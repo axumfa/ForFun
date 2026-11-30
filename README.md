@@ -26,7 +26,7 @@ vector, `std::vector<T*>` cells click through to their nodes), tries, STL contai
 
 ## What a run covers today
 **Several source files**: a program split over `.c`/`.cpp` files works. Visualize the file that has `main`; if it does not link on its own, the other `.c`/`.cpp` files in its folder that do not define `main` are compiled and linked with it (a file that links alone is built alone). To choose the files yourself, list them in `dsv.sources` (names relative to the file's folder, `*` allowed); `dsv.linkSiblings: false` turns the automatic mode off. Makefiles and CMake are not used (your own compile flags go in `dsv.extraCompilerFlags` / `dsv.extraCFlags`).
-**What you see stepped**: only code in the file you opened. Functions that live in other `.c`/`.cpp` files or in included headers run, and the data they build is drawn, but their lines are not shown one by one yet (to step through them, open the file that holds the code and pick a function or class to call).
+**What you see stepped**: your code in every file of that folder (and its subfolders): the file you opened, the other `.c`/`.cpp` files and your own headers. Library and system code (`std::vector`, `printf`) runs without being stepped.
 **Input**: give the program input with `dsv.stdin` (text, e.g. `"3\n10 20 30\n"`) or `dsv.stdinFile` (a file; relative to the visualized file's folder), and command-line arguments with `dsv.args` (one array item per argument); by default stdin is empty and there are no arguments.
 
 ## Requirements and settings
