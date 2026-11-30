@@ -101,15 +101,20 @@ class Table:
         return out
     def file_rows(self, fname): return {(r[2], r[0]) for r in self.rows if r[1] == fname and r[2] is not None}
 
+PAGE = 4096
+
 def find_bias(gdb_rows, table, fname):
     """Load bias (runtime pc - DWARF address) such that every row GDB knows for the file exists in the table: validates the parse and handles PIE.
-    gdb_rows = [(line, pc)]. None when no consistent bias exists (then the file is not sub-stepped)."""
+    gdb_rows = [(line, pc)]. None when no consistent bias exists, or when it is ambiguous (then the file is not sub-stepped).
+    A load bias is a multiple of the page size (0 for a non-PIE executable): other offsets are coincidences. GDB's table can be tiny (a one-line `main` has two rows), and then a
+    wrong offset can also fit it; a breakpoint armed at an address shifted that way lands inside an instruction and the program runs corrupted code."""
     have, g = table.file_rows(fname), [(l, p) for l, p in gdb_rows if l]
     if not g or not have: return None
-    for a in [a for l, a in have if l == g[0][0]]:
+    found = set()
+    for a in {a for l, a in have if l == g[0][0]}:
         b = g[0][1] - a
-        if all((l, p - b) in have for l, p in g): return b
-    return None
+        if b % PAGE == 0 and all((l, p - b) in have for l, p in g): found.add(b)
+    return found.pop() if len(found) == 1 else None
 
 if __name__ == "__main__" and sys.argv[1:2] == ["header"]:     # test hook: linetable.py header 'source line' -> JSON
     print(json.dumps({"header": is_loop_header(sys.argv[2])})); sys.exit(0)

@@ -668,9 +668,22 @@ def sub_bias(sal, fname):
         g = [(it.line, it.pc) for it in sal.symtab.linetable()]
         b = sub["lt"].find_bias(g, sub["table"], fname)
     except Exception: b = None
+    if b is not None and E.get("DSV_TEST_BIAS"): b = int(E["DSV_TEST_BIAS"])      # DSV_TEST_BIAS: test hook, pretend the bias is this (exercises insn_boundaries)
     ok[fname] = b
     if b is None: sub_log("line table of %s does not match gdb's; its lines are read whole" % fname)
     return b
+
+_bounds = {}
+def insn_boundaries(pc):
+    """Start addresses of the instructions of the function that contains pc (cached per function); None when unknown. A breakpoint anywhere else lands INSIDE an instruction:
+    gdb writes int3 into its bytes and the CPU runs corrupted code (this once made a `new` expression's cleanup `operator delete` run), so a row is armed only at one of these."""
+    try:
+        blk = gdb.block_for_pc(pc)
+        while blk is not None and blk.function is None: blk = blk.superblock
+        if blk is None: return None
+        if blk.start not in _bounds: _bounds[blk.start] = {i["addr"] for i in gdb.selected_frame().architecture().disassemble(blk.start, blk.end - 1)}
+        return _bounds[blk.start]
+    except Exception: return None
 
 class RowBp(gdb.Breakpoint):
     def __init__(self, addr, ctx):
@@ -730,6 +743,9 @@ def reconcile_and_arm(fk, sal):
     if b is None: return 0
     addrs = [a + b for a in sub["table"].after(gdb.selected_frame().pc() - b, fname, sal.line)]
     if not addrs: return 0                                 # single-statement lines keep today's behaviour
+    ib = insn_boundaries(gdb.selected_frame().pc())
+    if ib is None or any(a not in ib for a in addrs):      # never arm inside an instruction (see insn_boundaries): the line is read whole
+        sub_log("row addresses of %s:%d are not instruction boundaries; the line is read whole" % (fname, sal.line)); return 0
     if (fk, sal.line) in sub["disarmed"]: return 0         # its stops were all unchanged, 8 executions in a row (never re-armed)
     if is_header(fk, sal.line): return 0                   # `for (...) {` / `while (...)` with the body on other lines: its stops only repeat the body's first state
     c = {"frame": f, "file": fk, "line": sal.line, "bps": [], "n": 0, "emitted": 0, "off": False, "hit": False, "trunc": False}
