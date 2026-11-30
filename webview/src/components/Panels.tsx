@@ -22,14 +22,21 @@ function marked(t: string, col?: number, executedCol?: number) {
   return out;
 }
 
-export function SourcePanel(p: { sources: Record<string, string>; file: FileKey; line: number; col?: number; executedCol?: number; executed: { file: FileKey; line: number } | null }) {
+/** Tab order: the visualized file, then the other user files (schema v6 keys) by name, then the generated driver. */
+export const sourceTabs = (keys: string[]): string[] => [...new Set(keys)].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+const rank = (k: string) => (k === "main" ? 0 : k === "driver" ? 2 : 1);
+const tabLabel = (k: string, fileName?: string) => (k === "main" ? fileName || "source" : k);
+
+export function SourcePanel(p: { sources: Record<string, string>; fileName?: string; file: FileKey; line: number; col?: number; executedCol?: number; executed: { file: FileKey; line: number } | null }) {
   const [peek, setPeek] = useState<{ base: FileKey; file: string } | null>(null);
   const shown = peek && peek.base === p.file ? peek.file : p.file;
+  const missing = !(shown in p.sources);
   const lines = (p.sources[shown] ?? "").split("\n");
-  const names = Object.keys(p.sources);
+  const names = sourceTabs([...Object.keys(p.sources), p.file]);
   return (
     <section className="code" aria-label="Source code">
-      {names.length > 1 && <div className="tabs">{names.map((n) => <button key={n} className={n === shown ? "on" : ""} onClick={() => setPeek({ base: p.file, file: n })}>{n === "main" ? "source" : "driver"}</button>)}</div>}
+      {names.length > 1 && <div className="tabs">{names.map((n) => <button key={n} className={n === shown ? "on" : ""} onClick={() => setPeek({ base: p.file, file: n })}>{tabLabel(n, p.fileName)}</button>)}</div>}
+      {missing && <p className="muted pad">The text of {tabLabel(shown, p.fileName)} is not available.</p>}
       <div className="lines">
         {lines.map((t, n) => {
           const cur = shown === p.file && n + 1 === p.line, ex = p.executed && shown === p.executed.file && n + 1 === p.executed.line && !cur;

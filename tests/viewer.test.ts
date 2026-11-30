@@ -51,3 +51,21 @@ test("viewer: Logical | Internal switch renders, reflects the chosen view, and t
   assert.match(internal, /class="node circle live black/);
   assert.match(internal, /red-black tree/);
 });
+
+test("viewer: a multi-file trace has one tab per file (the visualized file under its own name, then the others), and the current line is marked in the file being run", async () => {
+  const Viewer = await loadViewer();
+  const dir = fs.mkdtempSync(path.join(root, "tests", ".tmp-mf-"));
+  try {
+    fs.writeFileSync(path.join(dir, "list.h"), "typedef struct Node { int val; struct Node *next; } Node;\nNode *push(Node *h, int v);\n");
+    fs.writeFileSync(path.join(dir, "list.c"), "#include <stdlib.h>\n#include \"list.h\"\nNode *push(Node *h, int v) {\n  Node *n = malloc(sizeof *n);\n  n->val = v;\n  n->next = h;\n  return n;\n}\n");
+    fs.writeFileSync(path.join(dir, "main.c"), "#include \"list.h\"\nint main(void) {\n  Node *h = 0;\n  h = push(h, 1);\n  return 0;\n}\n");
+    const r = await runTrace(path.join(dir, "main.c"), { ...cfg, cCompiler: "gcc" });
+    const i = r.trace.steps.findIndex((s) => s.file === "list.c" && s.line === 5);
+    assert.ok(i > 0, "the trace steps into list.c");
+    const html = renderToStaticMarkup(createElement(Viewer, { fileName: "main.c", sources: r.sources, trace: r.trace, programOutput: r.programOutput, initialStep: i }));
+    const tabs = [...html.matchAll(/<div class="tabs">(.*?)<\/div>/g)][0]?.[1] ?? "";
+    assert.deepEqual([...tabs.matchAll(/<button[^>]*>(.*?)<\/button>/g)].map((m) => m[1]), ["main.c", "list.c"]);
+    assert.match(tabs, /<button class="on">list\.c<\/button>/, "the file being run is the shown tab");
+    assert.match(html, /class="line current"><span class="ln">5<\/span><span class="src">[^<]*(<[^>]+>[^<]*)*n-&gt;val = v;/, "line 5 of list.c is the current line");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
