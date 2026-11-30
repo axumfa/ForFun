@@ -1,7 +1,7 @@
-/** Trace schema v5 (additive over v4: optional `sub`, `subStep`). Documented in docs/events.md. Pure types + parser; no I/O, no VS Code, no debugger. */
-export const SCHEMA_VERSION = 5;
+/** Trace schema v6 (additive over v5: `file` may be the relative path of another user file; v5 added optional `sub`, `subStep`). Documented in docs/events.md. Pure types + parser; no I/O, no VS Code, no debugger. */
+export const SCHEMA_VERSION = 6;
 /** Versions `parseTrace` reads. v5 only added optional fields to v4, so v4 data loads unchanged. */
-export const SUPPORTED_SCHEMAS: readonly number[] = [4, 5];
+export const SUPPORTED_SCHEMAS: readonly number[] = [4, 5, 6];
 
 /** A pointer as observed in the debuggee. Only `kind: "object"` denotes a relationship to a tracked heap allocation. */
 export interface PointerValue {
@@ -33,7 +33,8 @@ export interface StlValue {
 }
 export type Value = number | string | boolean | PointerValue | ArrayValue | StructValue | StlValue | null;
 
-export type FileKey = "main" | "driver";
+/** "main" = the visualized file, "driver" = the generated main, otherwise the path (with /) of another user file relative to the visualized file's folder (schema v6). */
+export type FileKey = string;
 /** Name of the pseudo-frame (always the outermost) that carries the program's global/static variables. */
 export const GLOBALS_FN = "(globals)";
 export interface Frame { fn: string; file: FileKey; line: number; locals: Record<string, Value>; }

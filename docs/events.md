@@ -1,15 +1,18 @@
-# Trace schema v5
-Source of truth: `core/events/types.ts` (`SCHEMA_VERSION = 5`). The engine writes JSONL, every record carries `"schema": 5`; v4 files are still read (`SUPPORTED_SCHEMAS`); `parseTrace` rejects
+# Trace schema v6
+Source of truth: `core/events/types.ts` (`SCHEMA_VERSION = 6`). The engine writes JSONL, every record carries `"schema": 6`; v4 and v5 files are still read (`SUPPORTED_SCHEMAS`); `parseTrace` rejects
 other versions and unknown kinds (a truncated *last* line, from a killed run, is tolerated).
 
 ## Records
-- `step`: `{step, fn, file: "main"|"driver", line, depth, frames[], events[]}` — state observed *before* `line` executes.
+- `step`: `{step, fn, file, line, depth, frames[], events[]}` (`file`, also in frames: `"main"` = the visualized file, `"driver"` = the generated `main`, otherwise (v6) the path, with `/`, of another user file relative to the visualized file's folder, e.g. `"list.c"`, `"include/util.h"`; code outside that folder is never a step) — state observed *before* `line` executes.
   `events` are the effects of the **previous** step's line (`History` exposes that line as `cause`).
 - `end`: `{reason: exited|step_limit|error|crashed|stalled|timeout, exitCode, message?, signal?, line?, doubleFrees?}` — always last
   (synthesised as `timeout` by the runner if the process was killed).
 
 ## Globals
 Variables with static storage declared in the user's source (file scope, `static`; not library globals) are carried as the **last** (outermost) frame of every step: `{fn: "(globals)", file: "main", line: 0, locals}`, in declaration order (`GLOBALS_FN` in `core/events/types.ts`). It is not a call frame: `depth` excludes it. Changes to a global appear as `local_changed` events. Function-local `static` variables are ordinary locals of their function. Added within schema v4 (older v4 traces simply lack the frame).
+
+## Other user files (v6, additive)
+Any source file under the visualized file's folder (subfolders included) is user code: other `.c`/`.cpp` files linked into the program and the student's own headers (header-only classes). Their lines are steps like the visualized file's, under the relative-path key; the runner ships their text in `sources[key]` (at most 50 files, 1 MiB each). System and library headers are outside the folder and are stepped over. The globals pseudo-frame is always that of the visualized file (or the driver). A v4/v5 trace is a valid v6 trace.
 
 ## Sub-line stops (v5, additive)
 A `step` record may carry `sub: k` (1, 2, ...): an intermediate stop *inside* source line `line`, i.e. the state after the line's k-th statement; the normal record at the line's start has no `sub`. `events` are the effects since the previous record, so a sub stop's `cause` (History) is the same line. A step record on a split line (sub stops and the first stop of that line) may carry `col`: the 1-based byte column of the statement about to run, from the DWARF row; absent or 0 = unknown (the whole line is highlighted). A step record may also carry `subCut: {why: "line"|"run", limit, line?}`: sub-stepping was cut by a budget just before it (on one line / for the whole run), so what it shows since the previous record is the rest of that line (or later lines) whole; the viewer marks it on the timeline. The `end` record may carry `subStep: {enabled, arch, subSteps, dropped, truncatedLines, budgetExceeded, armedAtEnd, truncated?: [file, line][], droppedByLine?: [line, count][], disarmedLines?: [file, line][], note?}`. Both are optional: v4 traces and lines that were not sub-stepped need no migration (`parseTrace` accepts schema 4 and 5).
@@ -45,4 +48,4 @@ ever see full frames. `DSV_NO_DELTA=1` makes the tracer write full frames (used 
 Freed objects keep their last known contents in `History` (shown dashed, only while something still points at them).
 
 ## Versioning
-Breaking changes bump `SCHEMA_VERSION`; additive optional fields (v5: `sub`, `subStep`) keep older readable versions in `SUPPORTED_SCHEMAS`. v1-v3 traces are rejected (v3 added the `StlValue` variant, v4 the frame deltas).
+Breaking changes bump `SCHEMA_VERSION`; additive changes (v5: `sub`, `subStep`; v6: user-file keys) keep older readable versions in `SUPPORTED_SCHEMAS`. v1-v3 traces are rejected (v3 added the `StlValue` variant, v4 the frame deltas).
