@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { runTrace, RunnerError, languageOf, resolveStdinFile, type RunnerConfig } from "../execution/runner.ts";
+import { runTrace, RunnerError, languageOf, resolveStdinFile, userFilePath, type RunnerConfig } from "../execution/runner.ts";
 import { VisualizerPanel } from "../communication/panel.ts";
 import { analyzeSource } from "../../../core/analysis/static.ts";
 import { setupTemplate, setupPrompt } from "./templates.ts";
@@ -57,13 +57,13 @@ export async function visualize(ctx: vscode.ExtensionContext, log: Logger): Prom
     entry = { setup };
   }
   await editor.document.save();
-  const file = editor.document.fileName, doc = editor.document;
+  const file = editor.document.fileName;
   const panel = VisualizerPanel.show(ctx);
   panel.post({ type: "loading", message: `Compiling and tracing ${path.basename(file)}…` });
   const deco = vscode.window.createTextEditorDecorationType({ isWholeLine: true, backgroundColor: new vscode.ThemeColor("editor.findMatchHighlightBackground"), overviewRulerColor: new vscode.ThemeColor("editorOverviewRuler.findMatchForeground") });
-  panel.onStep = (m) => {
-    if (m.file !== "main") return;
-    for (const ed of vscode.window.visibleTextEditors) if (ed.document.uri.toString() === doc.uri.toString()) ed.setDecorations(deco, [new vscode.Range(m.line - 1, 0, m.line - 1, 0)]);
+  panel.onStep = (m) => {   // highlight the line in whichever user file it belongs to (schema v6 keys); clear it everywhere else
+    const target = userFilePath(file, m.file);
+    for (const ed of vscode.window.visibleTextEditors) ed.setDecorations(deco, target && ed.document.uri.fsPath === target ? [new vscode.Range(m.line - 1, 0, m.line - 1, 0)] : []);
   };
   const t0 = Date.now();
   try {
