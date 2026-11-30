@@ -139,6 +139,19 @@
           "type": "string",
           "default": "",
           "description": "A file whose contents are fed to the program's standard input; a relative path is relative to the folder of the file you visualize. Takes precedence over dsv.stdin."
+        },
+        "dsv.sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra source files to compile and link with the file you visualize, for programs split over several .c/.cpp files: names or paths relative to its folder, with * allowed in the file name (for example \"*.cpp\"). When set, exactly these files are used. When empty, see dsv.linkSiblings."
+        },
+        "dsv.linkSiblings": {
+          "type": "boolean",
+          "default": true,
+          "description": "If the file does not link on its own (undefined references), also compile and link the other .c/.cpp files in its folder that do not define main. A file that links alone is built alone."
         }
       }
     }
