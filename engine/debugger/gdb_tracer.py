@@ -668,7 +668,6 @@ def sub_bias(sal, fname):
         g = [(it.line, it.pc) for it in sal.symtab.linetable()]
         b = sub["lt"].find_bias(g, sub["table"], fname)
     except Exception: b = None
-    if b is not None and E.get("DSV_TEST_BIAS"): b = int(E["DSV_TEST_BIAS"])      # DSV_TEST_BIAS: test hook, pretend the bias is this (exercises insn_boundaries)
     ok[fname] = b
     if b is None: sub_log("line table of %s does not match gdb's; its lines are read whole" % fname)
     return b
@@ -741,7 +740,8 @@ def reconcile_and_arm(fk, sal):
     fname = os.path.basename(sal.symtab.filename)
     b = sub_bias(sal, fname)
     if b is None: return 0
-    addrs = [a + b for a in sub["table"].after(gdb.selected_frame().pc() - b, fname, sal.line)]
+    shift = int(E.get("DSV_TEST_ARM_SHIFT") or 0)           # DSV_TEST_ARM_SHIFT: test hook, arm every address this many bytes off (exercises insn_boundaries)
+    addrs = [a + b + shift for a in sub["table"].after(gdb.selected_frame().pc() - b, fname, sal.line)]
     if not addrs: return 0                                 # single-statement lines keep today's behaviour
     ib = insn_boundaries(gdb.selected_frame().pc())
     if ib is None or any(a not in ib for a in addrs):      # never arm inside an instruction (see insn_boundaries): the line is read whole

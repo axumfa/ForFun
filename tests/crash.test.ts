@@ -57,15 +57,17 @@ int main() {
   assert.doesNotMatch(r.programOutput, /HANDLER/, "the tracer resumed the program after the fatal signal");
 });
 
-test("defence in depth: even with a wrong bias, no breakpoint is armed inside an instruction (the line is read whole, the program runs unmodified)", async () => {
-  process.env.DSV_TEST_BIAS = "-58";      // the value find_bias used to return for this program
+test("defence in depth: even if the armed addresses come out wrong, no breakpoint is armed inside an instruction (the line is read whole, the program runs unmodified)", async () => {
+  // A line with three statements is armed on every toolchain (tests/substep.test.ts relies on it); the exit code a + b + tmp = 4 shows the program ran unmodified.
+  const SWAP = "int main() {\n  int a = 1, b = 2, tmp = 0;\n  tmp = a; a = b; b = tmp;\n  return a + b + tmp;\n}\n";
+  const sub = (r: { trace: { end?: { subStep?: unknown } } }) => r.trace.end?.subStep as { subSteps: number; note?: string };
+  const normal = await trace("swap_normal.cpp", SWAP);
+  assert.ok(sub(normal.r).subSteps > 0, "premise: the swap line is split into sub-steps when the bias is right");
+  process.env.DSV_TEST_ARM_SHIFT = "1";   // every address shifted by one byte: not instruction starts
   try {
-    const { r, h, lines } = await trace("one_line_forced.cpp", ONE_LINE);
-    assert.equal(r.trace.end?.reason, "crashed");
-    const sub = r.trace.end?.subStep as { note?: string } | undefined;
-    assert.match(sub?.note ?? "", /instruction boundaries/, `subStep note: ${sub?.note}`);
-    const a = (h.stateAt(h.length - 1).frames[0]!.locals as Record<string, { kind?: string }>).a;
-    assert.equal(a?.kind, "object");
-    assert.deepEqual(findings(h, lines).filter((f) => f.code === "dangling" || f.code === "double-free"), []);
-  } finally { delete process.env.DSV_TEST_BIAS; }
+    const { r } = await trace("swap_forced.cpp", SWAP);
+    assert.match(sub(r).note ?? "", /instruction boundaries/, `subStep note: ${sub(r).note}`);
+    assert.equal(sub(r).subSteps, 0, "the line was read whole");
+    assert.equal(r.trace.end?.reason, "exited"); assert.equal(r.trace.end?.exitCode, 4, "the program ran unmodified");
+  } finally { delete process.env.DSV_TEST_ARM_SHIFT; }
 });
