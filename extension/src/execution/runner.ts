@@ -27,6 +27,11 @@ export interface RunnerConfig {
   args?: string[];
   /** Text fed to the program's stdin. Default: empty (EOF). `stdinFile` (a path, read by the extension, not by the program) wins over `stdin`. At most 1 MiB. */
   stdin?: string; stdinFile?: string;
+  /** Extra source files compiled and linked with the visualized file (multi-file projects). Names or paths relative to the file's folder; `*` and `?` allowed in the file name.
+   *  When set, exactly these files are used. When empty: see `linkSiblings`. */
+  extraSources?: string[];
+  /** Default true. If the file alone does not link (undefined references), compile and link the other .c/.cpp files of its folder that do not define `main`. A file that links alone is built alone. */
+  linkSiblings?: boolean;
   /** Optional driver: C/C++ statements run from a generated main() that includes the source (renamed main -> __dsv_user_main). */
   entry?: { setup: string };
 }
@@ -78,11 +83,48 @@ function exec(cmd: string, args: string[], opts: { cwd: string; env?: NodeJS.Pro
   });
 }
 
-export interface RunResult { trace: Trace; programOutput: string; log: string; traceBytes: number; sandbox: "bwrap" | "netns" | "none"; sources: Record<string, string>; }
+export interface RunResult { trace: Trace; programOutput: string; log: string; traceBytes: number; sandbox: "bwrap" | "netns" | "none"; sources: Record<string, string>; /** Base names of the extra files compiled and linked (multi-file projects); [] for a single file. */ linkedFiles: string[]; }
 
 /** C for `.c`; everything else (.cpp .cc .cxx .C, and anything unknown) is C++. The comparison is case-sensitive: `.C` is C++. */
 export type Lang = "c" | "c++";
 export const languageOf = (file: string): Lang => (path.extname(file) === ".c" ? "c" : "c++");
+
+const SOURCE_EXT = new Set([".c", ".cc", ".cpp", ".cxx", ".C"]);
+const MAX_SIBLINGS = 50;
+/** Source text with comments and string/char literals blanked, so that `// int main(` or "main(" are not mistaken for a definition. */
+const codeOnly = (t: string): string => t.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ").replace(/"(?:\\.|[^"\\\n])*"/g, '""').replace(/'(?:\\.|[^'\\\n])*'/g, "''");
+const definesMain = (file: string): boolean => { try { return /\bmain\s*\(/.test(codeOnly(fs.readFileSync(file, "utf8"))); } catch { return true; } };   // unreadable: do not link it
+
+/** The other .c/.cc/.cpp/.cxx files in the folder of `sourceFile` that do not define `main` (hidden files and the file itself excluded), sorted by name, at most 50. */
+export function discoverSiblings(sourceFile: string): string[] {
+  const dir = path.dirname(sourceFile), self = path.resolve(sourceFile);
+  let names: string[] = [];
+  try { names = fs.readdirSync(dir); } catch { return []; }
+  return names.filter((n) => !n.startsWith(".") && SOURCE_EXT.has(path.extname(n))).sort().map((n) => path.join(dir, n))
+    .filter((f) => path.resolve(f) !== self && fs.statSync(f).isFile() && !definesMain(f)).slice(0, MAX_SIBLINGS);
+}
+
+/** `dsv.sources` entries -> absolute files: relative to the folder of `sourceFile`, `*`/`?` allowed in the file name, the file itself skipped, no duplicates. A pattern that matches nothing is an error. */
+export function resolveExtraSources(sourceFile: string, patterns: string[]): string[] {
+  const dir = path.dirname(sourceFile), self = path.resolve(sourceFile), out: string[] = [];
+  for (const pat of patterns) {
+    const full = path.isAbsolute(pat) ? pat : path.join(dir, pat), name = path.basename(full);
+    let found: string[];
+    if (/[*?]/.test(name)) {
+      const re = new RegExp("^" + name.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
+      try { found = fs.readdirSync(path.dirname(full)).filter((n) => re.test(n) && !n.startsWith(".")).sort().map((n) => path.join(path.dirname(full), n)); } catch { found = []; }
+      if (!found.length) throw new RunnerError(`dsv.sources: no file matches '${pat}' (relative to ${dir}).`);
+    } else {
+      if (!fs.existsSync(full)) throw new RunnerError(`dsv.sources: cannot find '${pat}' (looked for ${full}).`);
+      found = [full];
+    }
+    for (const f of found) if (path.resolve(f) !== self && !out.includes(f)) out.push(f);
+  }
+  return out;
+}
+
+const SOURCES_HINT = `Other .c/.cpp files in the folder (without main) are linked automatically when the file does not link alone; to choose the files yourself, list them in the setting "dsv.sources" (names relative to this file's folder, '*' allowed).`;
+const MAIN_TWICE_HINT = `More than one of the compiled files defines main. Automatic mode skips files that define main; if you listed files in "dsv.sources", remove the one that defines main.`;
 
 /** Build the driver translation unit. The user's file is #included (so debug info keeps its real path). C needs `main(void)`. */
 export function makeDriver(sourceFile: string, setup: string, lang: Lang = "c++"): string {
@@ -127,6 +169,7 @@ export async function runTrace(sourceFile: string, cfg: RunnerConfig, workRoot =
   requireTool(cfg.compiler, "C++ compiler", "dsv.compiler", { apt: "g++", dnf: "gcc-c++" });   // also builds the allocation shim, so C needs it too
   requireTool(cfg.gdb, "GDB", "dsv.gdb", { apt: "gdb", dnf: "gdb" });
   const input = programInput(cfg);
+  const explicit = cfg.extraSources?.length ? resolveExtraSources(sourceFile, cfg.extraSources) : null;
   const work = fs.mkdtempSync(path.join(workRoot, "dsv-"));
   const prog = path.join(work, "prog"), shim = path.join(work, "libshim.so");
   const lim = { cwd: work, maxBytes: cfg.maxOutputBytes, memoryMB: cfg.maxMemoryMB || undefined, signal };
@@ -140,12 +183,36 @@ export async function runTrace(sourceFile: string, cfg: RunnerConfig, workRoot =
       unit = driverPath;
     }
     // Forced -O0 -g -fno-inline: tracing needs faithful line/variable info. User flags come first so ours win.
-    const cc = lang === "c" ? (cfg.cCompiler ?? "gcc") : cfg.compiler;
-    const flags = lang === "c" ? [`-std=${cfg.cStd ?? "c11"}`, ...(cfg.extraCFlags ?? [])] : [`-std=${cfg.std}`, ...cfg.extraFlags];
-    const c1 = await exec(cc, [...flags, "-O0", "-g", "-fno-inline", "-o", prog, unit, ...(lang === "c" ? ["-lm"] : [])],
-      { ...lim, timeoutMs: cfg.compileTimeoutMs });
-    if (c1.timedOut) throw new RunnerError("compilation timed out");
-    if (c1.code !== 0) throw new RunnerError(`compilation failed:\n${c1.stderr}`);
+    const flagsFor = (l: Lang) => (l === "c" ? [`-std=${cfg.cStd ?? "c11"}`, ...(cfg.extraCFlags ?? [])] : [`-std=${cfg.std}`, ...cfg.extraFlags]);
+    const ccFor = (l: Lang) => (l === "c" ? (cfg.cCompiler ?? "gcc") : cfg.compiler);
+    const forced = ["-O0", "-g", "-fno-inline"], ctl = { ...lim, timeoutMs: cfg.compileTimeoutMs };
+    let linkedFiles: string[] = [];
+    /** Several translation units: each is compiled with its own language's compiler, then linked (with the C++ compiler when any unit is C++). */
+    const buildMulti = async (extras: string[]) => {
+      const units = [unit, ...extras], objs: string[] = [];
+      for (const [i, f] of units.entries()) {
+        const l = languageOf(f), o = path.join(work, `obj${i}.o`), r = await exec(ccFor(l), [...flagsFor(l), ...forced, "-c", "-o", o, f], ctl);
+        if (r.timedOut) throw new RunnerError(`compilation of ${path.basename(f)} timed out`);
+        if (r.code !== 0) throw new RunnerError(`compilation failed:\n${r.stderr}`);
+        objs.push(o);
+      }
+      const anyCpp = units.some((f) => languageOf(f) !== "c");
+      const r = await exec(anyCpp ? cfg.compiler : (cfg.cCompiler ?? "gcc"), [...(anyCpp ? [`-std=${cfg.std}`] : []), "-o", prog, ...objs, ...(anyCpp ? [] : ["-lm"])], ctl);
+      if (r.timedOut) throw new RunnerError("linking timed out");
+      if (r.code !== 0) throw new RunnerError(`compilation failed:\n${r.stderr}` + (/multiple definition of .main./.test(r.stderr) ? `\n${MAIN_TWICE_HINT}` : ""));
+      linkedFiles = extras.map((f) => path.basename(f));
+    };
+    if (explicit) await buildMulti(explicit);
+    else {
+      const c1 = await exec(ccFor(lang), [...flagsFor(lang), ...forced, "-o", prog, unit, ...(lang === "c" ? ["-lm"] : [])], ctl);
+      if (c1.timedOut) throw new RunnerError("compilation timed out");
+      if (c1.code !== 0) {
+        const undef = /undefined reference to|undefined symbol/.test(c1.stderr);
+        const sibs = undef && cfg.linkSiblings !== false ? discoverSiblings(sourceFile) : [];
+        if (sibs.length) await buildMulti(sibs);
+        else throw new RunnerError(`compilation failed:\n${c1.stderr}` + (undef ? `\n${SOURCES_HINT}` : ""));
+      }
+    }
     const c2 = await exec(cfg.compiler, ["-std=c++17", "-O1", "-shared", "-fPIC", "-o", shim, path.join(cfg.engineDir, "runtime", "shim.cpp")],
       { ...lim, timeoutMs: cfg.compileTimeoutMs });
     if (c2.code !== 0) throw new RunnerError(`engine shim build failed:\n${c2.stderr}`);
@@ -175,7 +242,7 @@ export async function runTrace(sourceFile: string, cfg: RunnerConfig, workRoot =
     const programOutput = fs.existsSync(progOut) ? fs.readFileSync(progOut, "utf8").slice(0, cfg.maxOutputBytes) : "";
     const sources: Record<string, string> = { main: fs.readFileSync(sourceFile, "utf8") };
     if (driverText) sources.driver = driverText;
-    return { trace, programOutput, log: r.stderr, traceBytes: raw.length, sandbox: boxed ? "bwrap" : cfg.isolateNetwork && NETNS_OK ? "netns" : "none", sources };
+    return { trace, programOutput, log: r.stderr, traceBytes: raw.length, linkedFiles, sandbox: boxed ? "bwrap" : cfg.isolateNetwork && NETNS_OK ? "netns" : "none", sources };
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }
