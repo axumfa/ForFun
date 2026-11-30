@@ -3,7 +3,7 @@ Run:  gdb -q -batch -x gdb_tracer.py --args ./prog    with DSV_* env vars (see C
 Principle: every value written here was read from the debuggee's memory; nothing is inferred or invented."""
 import gdb, glob, itertools, json, os, re, shlex, signal, sys, threading, time
 
-SCHEMA = 5
+SCHEMA = 6
 E = os.environ
 MAX_STEPS = int(E.get("DSV_MAX_STEPS", "20000"))
 STALL_SECONDS = float(E.get("DSV_STALL_SECONDS", "3"))      # max wall time inside ONE gdb `step`
@@ -21,6 +21,8 @@ SUB_LINE = int(E.get("DSV_SUBSTEP_LINE", "64"))     # max sub-stops per executio
 SUB_RUN = int(E.get("DSV_SUBSTEP_RUN", "5000"))     # max sub-stops (snapshots) per run
 SRC = os.path.realpath(E["DSV_SRC"])
 DRIVER = os.path.realpath(E["DSV_DRIVER"]) if E.get("DSV_DRIVER") else None
+# User code = the visualized file, the driver, and any other source file under the visualized file's folder (other .c/.cpp files, the student's own headers).
+USER_DIR = os.path.realpath(E.get("DSV_USER_DIR") or os.path.dirname(SRC))
 OUT = open(E["DSV_OUT"], "w")
 LOG = E["DSV_ALLOC_LOG"]
 open(LOG, "w").close()
@@ -496,13 +498,23 @@ def read_val(v, objs, depth=0):
     except gdb.error as e:
         return "<unreadable: %s>" % e
 
+_fk = {}
 def file_key(sal):
-    """`sal` is anything with a `.symtab` (a gdb Symtab_and_line, or a Symbol)."""
+    """`sal` is anything with a `.symtab` (a gdb Symtab_and_line, or a Symbol). "main" (the visualized file), "driver", the path relative to USER_DIR of
+    another user file ("list.c", "include/util.h"), or None (library/system code: stepped over). Cached per symtab path (realpath is a syscall per call)."""
     if not sal.symtab: return None
-    p = os.path.realpath(sal.symtab.fullname())
-    if p == SRC: return "main"
-    if DRIVER and p == DRIVER: return "driver"
-    return None
+    full = sal.symtab.fullname()
+    if full in _fk: return _fk[full]
+    p = os.path.realpath(full); k = None
+    if p == SRC: k = "main"
+    elif DRIVER and p == DRIVER: k = "driver"
+    elif os.path.isfile(p):
+        rel = os.path.relpath(p, USER_DIR)
+        if not rel.startswith("..") and not os.path.isabs(rel): k = rel.replace(os.sep, "/"); k = "./" + k if k in ("main", "driver") else k
+    _fk[full] = k
+    return k
+
+def file_path(fk): return SRC if fk == "main" else DRIVER if fk == "driver" else os.path.join(USER_DIR, fk)
 
 GLOBALS = "(globals)"
 def read_globals(sal, objs):
@@ -542,7 +554,7 @@ def snapshot():
                     b = b.superblock
             except gdb.error: pass
             frames.append({"fn": f.name(), "file": fk, "line": sal.line, "locals": loc})
-            gsal = gsal or sal
+            if gsal is None or (fk in ("main", "driver") and file_key(gsal) not in ("main", "driver")): gsal = sal      # globals of the visualized file, also while another user file runs
         f = f.older()
     if gsal is not None:
         g = read_globals(gsal, objs)
@@ -655,7 +667,7 @@ def sub_init():
 _src_lines = {}
 def is_header(fk, line):
     try:
-        if fk not in _src_lines: _src_lines[fk] = open(SRC if fk == "main" else DRIVER, encoding="utf8", errors="replace").read().split("\n")
+        if fk not in _src_lines: _src_lines[fk] = open(file_path(fk), encoding="utf8", errors="replace").read().split("\n")
         t = _src_lines[fk]
         return 0 < line <= len(t) and sub["lt"].is_loop_header(t[line - 1])
     except Exception: return False

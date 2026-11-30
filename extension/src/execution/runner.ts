@@ -145,6 +145,15 @@ function requireTool(cmd: string, role: string, setting: string, pkgs: { apt: st
 }
 
 const MAX_STDIN_BYTES = 1 << 20;
+const MAX_SHOWN_FILES = 50;
+
+/** Absolute path of a trace file key (schema v6): "main" = the visualized file, "driver" = none (generated), else a path relative to its folder; undefined if it would leave that folder. */
+export function userFilePath(sourceFile: string, key: string): string | undefined {
+  if (key === "main") return sourceFile;
+  if (key === "driver") return undefined;
+  const dir = path.resolve(path.dirname(sourceFile)), f = path.resolve(dir, key);
+  return f.startsWith(dir + path.sep) ? f : undefined;
+}
 
 /** A `dsv.stdinFile` that is relative is taken relative to the folder of the file being visualized; blank means none. */
 export const resolveStdinFile = (p: string, sourceFile: string): string | undefined => (p.trim() ? (path.isAbsolute(p) ? p : path.join(path.dirname(sourceFile), p)) : undefined);
@@ -220,7 +229,7 @@ export async function runTrace(sourceFile: string, cfg: RunnerConfig, workRoot =
     const traceOut = path.join(work, "trace.jsonl"), progOut = path.join(work, "program_out.txt");
     const stdinPath = path.join(work, "stdin.txt");
     fs.writeFileSync(stdinPath, input.stdin);
-    const env: NodeJS.ProcessEnv = { ...process.env, DSV_SRC: sourceFile, DSV_STDIN: stdinPath, DSV_ARGS: JSON.stringify(input.args), DSV_OUT: traceOut, DSV_ALLOC_LOG: path.join(work, "alloc.log"),
+    const env: NodeJS.ProcessEnv = { ...process.env, DSV_SRC: sourceFile, DSV_USER_DIR: path.dirname(sourceFile), DSV_STDIN: stdinPath, DSV_ARGS: JSON.stringify(input.args), DSV_OUT: traceOut, DSV_ALLOC_LOG: path.join(work, "alloc.log"),
       DSV_SHIM: shim, DSV_PROG_OUT: progOut, DSV_MAX_STEPS: String(cfg.maxSteps),
       DSV_TRACER_DIR: path.join(cfg.engineDir, "debugger"), DSV_SUBSTEP: cfg.subSteps === false ? "0" : "1",
       DSV_SUBSTEP_LINE: String(cfg.maxSubStepsPerLine ?? 64), DSV_SUBSTEP_RUN: String(cfg.maxSubStepsPerRun ?? 5000) };
@@ -242,6 +251,12 @@ export async function runTrace(sourceFile: string, cfg: RunnerConfig, workRoot =
     const programOutput = fs.existsSync(progOut) ? fs.readFileSync(progOut, "utf8").slice(0, cfg.maxOutputBytes) : "";
     const sources: Record<string, string> = { main: fs.readFileSync(sourceFile, "utf8") };
     if (driverText) sources.driver = driverText;
+    // Other user files the trace stepped through (schema v6 keys are paths relative to the visualized file's folder): ship their text for the source view.
+    for (const k of [...new Set(trace.steps.map((st) => st.file))].filter((k) => k !== "main" && k !== "driver").slice(0, MAX_SHOWN_FILES)) {
+      const f = userFilePath(sourceFile, k);
+      if (!f) continue;
+      try { const t = fs.readFileSync(f, "utf8"); if (Buffer.byteLength(t) <= MAX_STDIN_BYTES) sources[k] = t; } catch { /* deleted meanwhile: shown without text */ }
+    }
     return { trace, programOutput, log: r.stderr, traceBytes: raw.length, linkedFiles, sandbox: boxed ? "bwrap" : cfg.isolateNetwork && NETNS_OK ? "netns" : "none", sources };
   } finally {
     fs.rmSync(work, { recursive: true, force: true });

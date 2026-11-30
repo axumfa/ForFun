@@ -234,7 +234,8 @@ test("schema: v4 traces (no `sub`, no `subStep`) load without migration; v5 fiel
   const t = parseTrace(v4);
   assert.equal(t.steps.length, 2); assert.equal(t.steps[1]!.sub, undefined); assert.equal(t.steps[1]!.frames[0]!.locals.a, 2); assert.equal(t.end?.subStep, undefined);
   assert.throws(() => parseTrace(v4.replace(/"schema":4/g, '"schema":3')), /unsupported schema/);
-  assert.throws(() => parseTrace(v4.replace(/"schema":4/g, '"schema":6')), /unsupported schema/);
+  assert.equal(parseTrace(v4.replace(/"schema":4/g, '"schema":6')).steps.length, 2, "v6 (other user files as file keys) is additive: a v4/v5-shaped trace is valid v6");
+  assert.throws(() => parseTrace(v4.replace(/"schema":4/g, '"schema":7')), /unsupported schema/);
 });
 
 // --- the DWARF line-row reader (engine/debugger/linetable.py, vendored pyelftools) on a binary compiled here ---

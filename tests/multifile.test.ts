@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { runTrace, RunnerError, discoverSiblings, type RunnerConfig } from "../extension/src/execution/runner.ts";
+import { runTrace, RunnerError, discoverSiblings, userFilePath, type RunnerConfig } from "../extension/src/execution/runner.ts";
 import { History } from "../core/snapshots/history.ts";
 import { interpret } from "../core/adapters/index.ts";
 import { cfg } from "./helpers.ts";
@@ -126,4 +126,82 @@ test("the function/class driver works with sibling files too (the picked file ha
   const main = project({ "helper.cpp": "int twice(int x) { return 2 * x; }\n", "app.cpp": "#include <cstdio>\nint twice(int);\nint run() { return twice(21); }\n" }, "app.cpp");
   const r = await run(main, { entry: { setup: 'int v = run(); std::printf("v=%d\\n", v);' } });
   assert.equal(r.programOutput, "v=42\n"); assert.deepEqual(r.linkedFiles, ["helper.cpp"]);
+});
+
+// --- part B: every user file under the visualized file's folder is traced line by line (file keys = paths relative to that folder) ---
+const filesOf = (r: { trace: { steps: { file: string }[] } }) => [...new Set(r.trace.steps.map((s) => s.file))].sort();
+const linesIn = (r: { trace: { steps: { file: string; line: number }[] } }, f: string) => [...new Set(r.trace.steps.filter((s) => s.file === f).map((s) => s.line))].sort((a, b) => a - b);
+
+test("code in the other .c file is stepped line by line under its own file key, and its text is shipped with the trace", async () => {
+  const main = project({ "list.h": LIST_H, "list.c": LIST_C, "main.c": MAIN_C }, "main.c");
+  const r = await run(main);
+  assert.deepEqual(filesOf(r), ["list.c", "main"], "no system files, no header without code");
+  assert.deepEqual(linesIn(r, "list.c"), [3, 4], "push (line 3) and sum (line 4) were stepped");
+  assert.equal(r.sources["list.c"], LIST_C);
+  for (const f of filesOf(r)) assert.ok(!f.startsWith("/") && !f.includes(".."), f);
+});
+
+test("a header-only class in the student's own header is stepped (file key = the header's name); the STL is not", async () => {
+  const LL = `#pragma once
+#include <vector>
+struct Node { int val; Node* next; };
+class LinkedList {
+  Node* head = nullptr;
+  std::vector<int> seen;
+public:
+  void push_front(int v) {
+    Node* n = new Node{v, head};
+    head = n;
+    seen.push_back(v);
+  }
+};
+`;
+  const main = project({ "LinkedList.h": LL, "main.cpp": `#include "LinkedList.h"\nint main() {\n  LinkedList list;\n  for (int i = 1; i <= 3; i++) list.push_front(i);\n  return 0;\n}\n` }, "main.cpp");
+  const r = await run(main);
+  assert.deepEqual(filesOf(r), ["LinkedList.h", "main"]);
+  assert.deepEqual(linesIn(r, "LinkedList.h").filter((l) => l >= 9 && l <= 11), [9, 10, 11]);
+  assert.equal(r.sources["LinkedList.h"], LL);
+});
+
+test("a header in a subfolder gets its relative path as key", async () => {
+  const main = project({ "main.cpp": `#include "include/util.h"\nint main() {\n  int x = twice(4);\n  return x - 8;\n}\n` }, "main.cpp");
+  fs.mkdirSync(path.join(path.dirname(main), "include"));
+  fs.writeFileSync(path.join(path.dirname(main), "include", "util.h"), "#pragma once\ninline int twice(int x) {\n  return 2 * x;\n}\n");
+  const r = await run(main);
+  assert.deepEqual(filesOf(r), ["include/util.h", "main"]); assert.deepEqual(linesIn(r, "include/util.h"), [3, 4], "the body and the closing brace, as gdb steps any function");
+});
+
+test("globals are those of the visualized file, also while another file runs; a line with two statements in the other file is split", async () => {
+  const LIST2_C = `#include <stdlib.h>
+#include "list.h"
+static int pushes = 0;
+Node *push(Node *h, int v) {
+  Node *n = malloc(sizeof *n);
+  n->val = v; n->next = h;
+  pushes++;
+  return n;
+}
+int sum(Node *h) { int s = 0; while (h) { s += h->val; h = h->next; } return s; }
+`;
+  const MAIN2_C = MAIN_C.replace("#include \"list.h\"\n", "#include \"list.h\"\nint built = 0;\n").replace("h = push(h, i);", "{ h = push(h, i); built++; }");
+  const main = project({ "list.h": LIST_H, "list.c": LIST2_C, "main.c": MAIN2_C }, "main.c");
+  const r = await run(main), h = new History(r.trace);
+  const inList = h.steps.findIndex((s) => s.file === "list.c" && s.line === 7);
+  assert.ok(inList > 0);
+  const g = h.stateAt(inList).frames.find((f) => f.fn === "(globals)");
+  assert.deepEqual(Object.keys(g?.locals ?? {}), ["built"], "the visualized file's globals, not list.c's");
+  assert.ok(r.trace.steps.some((s) => s.file === "list.c" && s.line === 6 && (s.sub ?? 0) > 0), "the two statements on list.c:6 are sub-steps");
+});
+
+test("schema v6 is written; the driver keeps its key", async () => {
+  const main = project({ "helper.cpp": "int twice(int x) {\n  return 2 * x;\n}\n", "app.cpp": "#include <cstdio>\nint twice(int);\nint run() {\n  return twice(21);\n}\n" }, "app.cpp");
+  const r = await run(main, { entry: { setup: "int v = run();" } });
+  assert.equal(r.trace.end?.schema, 6);
+  assert.deepEqual(filesOf(r), ["driver", "helper.cpp", "main"]);
+});
+
+test("userFilePath: main is the file, driver has none, other keys stay inside the file's folder", () => {
+  assert.equal(userFilePath("/w/p/main.c", "main"), "/w/p/main.c"); assert.equal(userFilePath("/w/p/main.c", "driver"), undefined);
+  assert.equal(userFilePath("/w/p/main.c", "list.c"), "/w/p/list.c"); assert.equal(userFilePath("/w/p/main.c", "include/u.h"), "/w/p/include/u.h");
+  assert.equal(userFilePath("/w/p/main.c", "../secret.c"), undefined); assert.equal(userFilePath("/w/p/main.c", "/etc/passwd"), undefined);
 });
