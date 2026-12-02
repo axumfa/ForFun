@@ -32,7 +32,7 @@ vector, `std::vector<T*>` cells click through to their nodes), tries, STL contai
 ## Requirements and settings
 Linux, `g++` (also builds the allocation shim), `gcc` for C files, `gdb` with Python support. The language comes from the file extension
 (`.c` = C; `.cpp .cc .cxx .C` = C++). Heap blocks from `malloc/calloc/realloc/free` and `new/delete` are tracked. Settings under `dsv.*`: compiler, cCompiler,
-gdb, cppStandard, cStd (default `c11`), extraCompilerFlags, extraCFlags, sources, linkSiblings, args, stdin, stdinFile, timeouts, maxSteps, maxMemoryMB, isolateNetwork, sandbox (`auto`: run the program under bubblewrap when installed: read-only filesystem, no network, `$HOME` hidden). See `docs/limitations.md` for what is *not* supported (important before relying on it).
+gdb, cppStandard, cStd (default `c11`), extraCompilerFlags, extraCFlags, sources, linkSiblings, args, stdin, stdinFile, maxDepth, timeouts, maxSteps, maxMemoryMB, isolateNetwork, sandbox (`auto`: run the program under bubblewrap when installed: read-only filesystem, no network, `$HOME` hidden). See `docs/limitations.md` for what is *not* supported (important before relying on it).
 
 ## Develop
 `npm install && npm run build && npm test` — F5 on `extension/` runs it in an Extension Development Host. `npm run trace -- examples/binary-trees/bst.cpp last` traces a file and prints the scenes without VS Code. Architecture: `docs/architecture.md`.
