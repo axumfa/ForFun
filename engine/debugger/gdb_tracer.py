@@ -9,10 +9,9 @@ MAX_STEPS = int(E.get("DSV_MAX_STEPS", "20000"))
 STALL_SECONDS = float(E.get("DSV_STALL_SECONDS", "3"))      # max wall time inside ONE gdb `step`
 MAX_OBJECTS = int(E.get("DSV_MAX_OBJECTS", "3000"))
 MAX_ELEMS = 512
-# Reading a heap object follows its pointers (read_val -> read_heap -> read_struct_fields -> read_val: ~3 Python frames per node), so a list/tree chain of N nodes needs ~3N frames.
-# Python's default limit (1000) killed the tracer at ~330 nodes. 5000 covers ~1600-node chains; it is not higher because on Python 3.10 (Ubuntu 22.04's gdb) each frame also uses C stack,
-# and a gdb crash would be worse than the clean "tracer failure: RecursionError" end record that longer chains still get.
-sys.setrecursionlimit(5000)
+# Heap objects are read by an iterative worklist (M13), so a list/tree chain no longer costs Python stack; the limit only bounds the nesting inside one
+# value (structs in structs, STL entries). DSV_TEST_RECURSION_LIMIT: test hook (a low limit proves chains do not recurse).
+sys.setrecursionlimit(int(E.get("DSV_TEST_RECURSION_LIMIT") or 5000))
 MAX_STL = int(E.get("DSV_MAX_STL_ELEMS", "200"))   # entries read per STL container per step (the rest is only counted)
 NO_PRINTERS = E.get("DSV_NO_PRINTERS") == "1"      # test hook: behave as if no libstdc++ pretty-printers exist
 # M9 sub-line stepping: budgets (a line that exceeds either falls back to the per-line read), kill switch
@@ -44,6 +43,7 @@ def tname(ty):
     return re.sub(r"\b(struct|union|enum)\s+(?=\w)", "", str(ty))
 
 def read_log():
+    """Apply the shim's new log lines to `allocs`. Every block whose status or size changes is recorded in `_changed` (cached objects pointing into it are re-read)."""
     global logpos
     with open(LOG) as f:
         f.seek(logpos); data = f.read(); logpos = f.tell()
@@ -51,21 +51,25 @@ def read_log():
         p = ln.split()
         if len(p) < 2: continue
         a = int(p[1], 16)
-        if p[0] == "A": drop_children(a); allocs[a] = {"size": int(p[2]), "state": "LIVE"}; known.pop(a, None)
+        if p[0] == "A": drop_children(a); allocs[a] = {"size": int(p[2]), "state": "LIVE"}; known.pop(a, None); _changed.append((a, a + max(int(p[2]), 1)))
         elif p[0] == "R":     # realloc: R old new size. The learned type follows the block, whether it grew in place or moved.
             new = int(p[2], 16); ty = known.get(a) if a else None
+            if a in allocs: _changed.append((a, a + max(allocs[a]["size"], 1)))
+            _changed.append((new, new + max(int(p[3]), 1)))
             if a and a != new and a in allocs: allocs[a]["state"] = "FREED"      # moved: the old block is freed (keeps its type, like free())
             allocs[new] = {"size": int(p[3]), "state": "LIVE"}
             if a != new: known.pop(new, None)
             if ty is not None: known[new] = ty
         elif p[0] == "F":
             if a in allocs and allocs[a]["state"] == "FREED": double_frees.append(hx(a))
-            if a in allocs: allocs[a]["state"] = "FREED"
+            if a in allocs: allocs[a]["state"] = "FREED"; _changed.append((a, a + max(allocs[a]["size"], 1)))
             for c in children.get(a, ()):
                 if c in allocs: allocs[c]["state"] = "FREED"
 
 def drop_children(b):
-    for c in children.pop(b, ()): allocs.pop(c, None); known.pop(c, None)
+    for c in children.pop(b, ()):
+        i = allocs.pop(c, None); known.pop(c, None)
+        if i: _changed.append((c, c + max(i["size"], 1)))
 
 def find_alloc(addr):
     """Innermost live allocation containing addr (a make_shared object nests inside its control block); else a freed one (live wins over stale: freed blocks may overlap reused memory)."""
@@ -91,7 +95,7 @@ def register_inplace(v):
         if info is None or info["state"] != "LIVE": return
         size = v["_M_ptr"].type.strip_typedefs().target().strip_typedefs().sizeof
         if size <= 0 or not (pi < p and p + size <= pi + info["size"]): return
-        allocs[p] = {"size": size, "state": "LIVE"}; children.setdefault(pi, []).append(p)
+        allocs[p] = {"size": size, "state": "LIVE"}; children.setdefault(pi, []).append(p); _cache.clear()      # rare (make_shared): start over
     except Exception: pass
 
 def classify(addr):
@@ -107,6 +111,60 @@ def is_vector(t):
 def addr_of(v):
     try: return hx(int(v.address))
     except Exception: return None
+
+# --- M13: incremental snapshots + iterative structure walk ---------------------------------------------------------------------------------
+# Heap objects are read from a LIFO worklist, never by recursion: a pointer to an object is *discovered* while a value is read and read afterwards,
+# in the same depth-first pre-order the old recursive walk used (so object order and events are unchanged). Chain length is then bounded by
+# MAX_OBJECTS, not by Python's stack. A parsed object is cached with its raw bytes: while its bytes are unchanged and nothing it points into changed
+# allocation status, it is reused instead of re-parsed field by field. Objects whose rendering reads other memory (strings behind char*, STL
+# containers, std::string, smart pointers, references) are never cached.
+_stack = []          # pending (base, type, gated): read when popped; `gated` = subject to MAX_OBJECTS (pointer-discovered)
+_coll = [None]       # list receiving the objects discovered while one value / one object is read (None: discovery off)
+_objs = [None]       # the snapshot's object table: discovery only for it (cross-checks read into throwaway dicts)
+_ext = [False]       # the object being parsed depends on memory outside itself
+_ptrs = [None]       # raw pointer values classified while parsing one object
+_cache = {}          # base -> (type name, bytes, entry, discovered children, pointer values, type object)
+_changed = []        # (start, end) of blocks whose allocation status changed since the last snapshot
+_mem = {}            # base -> bytes of each LIVE allocation (<= 1 MiB), read in a few contiguous spans per snapshot
+CACHE_MAX_BYTES = 1 << 20
+CACHE = E.get("DSV_NO_CACHE") != "1"     # DSV_NO_CACHE=1: test hook, re-parse every object at every stop (the reference the cache must equal)
+
+def load_mem():
+    _mem.clear()
+    live = sorted((b, i["size"]) for b, i in allocs.items() if i["state"] == "LIVE" and 0 < i["size"] <= CACHE_MAX_BYTES)
+    spans = []
+    for b, sz in live:
+        if spans and b <= spans[-1][1] + 512 and b + sz - spans[-1][0] <= CACHE_MAX_BYTES: spans[-1][1] = max(spans[-1][1], b + sz); spans[-1][2].append((b, sz))
+        else: spans.append([b, b + sz, [(b, sz)]])
+    inf = gdb.selected_inferior()
+    for st, en, blocks in spans:
+        try: m = bytes(inf.read_memory(st, en - st))
+        except Exception: continue                   # not cached this stop
+        for b, sz in blocks: _mem[b] = m[b - st:b - st + sz]
+
+def invalidate():
+    """Drop cached objects that lie in, or point into, a block whose allocation status changed (a pointer's kind object/freed/unresolved may differ now)."""
+    if not _changed: return
+    rs = list(_changed); del _changed[:]
+    for b in [b for b, c in _cache.items() if any(lo <= b < hi or any(lo <= q < hi for q in c[4]) for lo, hi in rs)]: del _cache[b]
+
+def discover(base, ty, objs):
+    if _coll[0] is not None and objs is _objs[0]: _coll[0].append((base, ty, True))
+
+def drain(objs):
+    while _stack:
+        base, ty, gated = _stack.pop()
+        if hx(base) in objs or (gated and len(objs) >= MAX_OBJECTS): continue
+        read_heap(base, ty, objs)
+
+def read_top(v, objs):
+    """Read one top-level value (a local or a global), then every heap object reachable from it."""
+    saved, kids = _coll[0], []
+    _coll[0] = kids
+    try: r = read_val(v, objs)
+    finally: _coll[0] = saved
+    _stack.extend(reversed(kids)); drain(objs)
+    return r
 
 def read_struct_fields(v, t, objs, depth):
     fields = {}
@@ -124,25 +182,37 @@ def read_struct_fields(v, t, objs, depth):
     return fields
 
 def read_heap(base, ty, objs):
-    """Read the heap allocation at base as struct (typed pointer) or array (scalar/pointer element type)."""
+    """Read the heap allocation at base as struct (typed pointer) or array (scalar/pointer element type). Reuses the cached entry when its bytes are unchanged.
+    Pointers to other objects are discovered (read later by `drain`), never followed here."""
     key = hx(base)
     if key in objs: return
     info = allocs[base]; known[base] = ty
-    tt = ty.strip_typedefs()
-    ent = {"type": tname(ty), "state": "LIVE", "size": info["size"]}
+    raw, c = _mem.get(base), _cache.get(base)
+    if CACHE and c is not None and raw is not None and c[1] == raw and (c[5] is ty or c[0] == tname(ty)):    # children replayed from the cache carry the same type object
+        objs[key] = c[2]; _stack.extend(reversed(c[3])); return
+    tn, tt = tname(ty), ty.strip_typedefs()
+    ent = {"type": tn, "state": "LIVE", "size": info["size"]}
     objs[key] = ent
+    saved, kids = (_coll[0], _ext[0], _ptrs[0]), []
+    _coll[0], _ext[0], _ptrs[0] = kids, False, []
     try:
         p = gdb.Value(base).cast(ty.pointer())
         if tt.code == gdb.TYPE_CODE_STRUCT or tt.code == gdb.TYPE_CODE_UNION:
             if info["size"] >= tt.sizeof and tt.sizeof > 0 and info["size"] // tt.sizeof > 1:   # new T[n] of structs
                 n = min(info["size"] // tt.sizeof, MAX_ELEMS)
-                ent["type"] = tname(ty) + "[]"; ent["elems"] = [read_val((p + i).dereference(), objs, 1) for i in range(n)]
+                ent["type"] = tn + "[]"; ent["elems"] = [read_val((p + i).dereference(), objs, 1) for i in range(n)]
             else: ent["fields"] = read_struct_fields(p.dereference(), tt, objs, 0)
         else:
             sz = max(tt.sizeof, 1); n = min(info["size"] // sz, MAX_ELEMS)
-            ent["type"] = tname(ty) + "[]"; ent["elems"] = [read_val((p + i).dereference(), objs, 1) for i in range(n)]
+            ent["type"] = tn + "[]"; ent["elems"] = [read_val((p + i).dereference(), objs, 1) for i in range(n)]
     except gdb.error as e:
-        ent["state"] = "UNREADABLE"; ent["error"] = str(e)
+        ent["state"] = "UNREADABLE"; ent["error"] = str(e); _ext[0] = True
+    finally:
+        ext, ptrs = _ext[0], _ptrs[0]
+        _coll[0], _ext[0], _ptrs[0] = saved
+    if raw is not None and not ext: _cache[base] = (tn, raw, ent, kids, ptrs, ty)
+    else: _cache.pop(base, None)
+    _stack.extend(reversed(kids))
 
 # --- STL containers (M8): map/set/list read by a validated node walk, everything else via libstdc++'s GDB pretty-printers --------
 STL_RE = re.compile(r"^std::(?:__cxx11::)?(map|multimap|set|multiset|unordered_map|unordered_multimap|unordered_set|unordered_multiset|list|deque)<")
@@ -436,6 +506,7 @@ def c_string(a, target):
     try:
         tt = target.strip_typedefs()
         if tt.code not in (gdb.TYPE_CODE_INT, gdb.TYPE_CODE_CHAR) or tt.sizeof != 1 or "char" not in str(tt): return None
+        _ext[0] = True                               # the text lives outside the object holding the pointer
         b = bytes(gdb.selected_inferior().read_memory(a, 41))
     except Exception:
         try: b = bytes(gdb.selected_inferior().read_memory(a, 1))
@@ -451,9 +522,11 @@ def read_val(v, objs, depth=0):
     try:
         t = v.type.strip_typedefs()
         if t.code == gdb.TYPE_CODE_REF or t.code == gdb.TYPE_CODE_RVALUE_REF:
+            _ext[0] = True
             return read_val(v.referenced_value(), objs, depth)
         if t.code == gdb.TYPE_CODE_PTR:
             a = int(v); kind, base, off = classify(a)
+            if _ptrs[0] is not None: _ptrs[0].append(a)
             r = {"ptr": hx(a), "kind": kind, "to": tname(t.target())}
             cs = c_string(a, t.target()) if a else None
             if cs is not None: r["str"] = cs
@@ -461,8 +534,8 @@ def read_val(v, objs, depth=0):
             if kind == "object":
                 r["offset"] = off
                 tt = t.target().strip_typedefs()
-                if off == 0 and tt.code != gdb.TYPE_CODE_VOID and tt.code != gdb.TYPE_CODE_FUNC and len(objs) < MAX_OBJECTS and not INTERNAL_NODE_RE.match(tname(t.target())):
-                    read_heap(base, t.target(), objs)
+                if off == 0 and tt.code != gdb.TYPE_CODE_VOID and tt.code != gdb.TYPE_CODE_FUNC and not INTERNAL_NODE_RE.match(tname(t.target())):
+                    discover(base, t.target(), objs)         # read after this value/object (MAX_OBJECTS is checked then, as before)
             return r
         if t.code == gdb.TYPE_CODE_ENUM: return str(v)
         if t.code in (gdb.TYPE_CODE_INT, gdb.TYPE_CODE_CHAR): return int(v)
@@ -474,10 +547,11 @@ def read_val(v, objs, depth=0):
             if addr_of(v): r["addr"] = addr_of(v)
             return r
         n = t.name or tname(v.type)
-        if t.code == gdb.TYPE_CODE_STRUCT and ITER_RE.match(n): return str(v)[:200]
-        if t.code == gdb.TYPE_CODE_STRUCT and SP_RE.match(n): register_inplace(v)
-        if t.code == gdb.TYPE_CODE_STRUCT and depth < 6 and stl_kind(t): return read_stl(v, t, stl_kind(t), objs, depth)
+        if t.code == gdb.TYPE_CODE_STRUCT and ITER_RE.match(n): _ext[0] = True; return str(v)[:200]
+        if t.code == gdb.TYPE_CODE_STRUCT and SP_RE.match(n): _ext[0] = True; register_inplace(v)
+        if t.code == gdb.TYPE_CODE_STRUCT and depth < 6 and stl_kind(t): _ext[0] = True; return read_stl(v, t, stl_kind(t), objs, depth)
         if t.code == gdb.TYPE_CODE_STRUCT and is_vector(t) and depth < 6:
+            _ext[0] = True
             st, fi = v["_M_impl"]["_M_start"], v["_M_impl"]["_M_finish"]
             cap = int(v["_M_impl"]["_M_end_of_storage"] - st)
             cnt = min(int(fi - st), MAX_ELEMS)
@@ -488,6 +562,7 @@ def read_val(v, objs, depth=0):
             if addr_of(v): r["addr"] = addr_of(v)
             return r
         if "basic_string" in n:
+            _ext[0] = True
             return str(v)[:200]
         if t.code == gdb.TYPE_CODE_STRUCT and depth < 5:
             r = {"kind": "struct", "type": n, "fields": read_struct_fields(v, t, objs, depth)}
@@ -532,14 +607,15 @@ def read_globals(sal, objs):
     g = {}
     for _, name, sym in sorted(out, key=lambda x: (x[0], x[1])):
         if name in g or name.startswith("__"): continue
-        try: g[name] = read_val(sym.value(), objs)
+        try: g[name] = read_top(sym.value(), objs)
         except Exception: pass
     return g
 
 def user_depth(frames): return sum(1 for f in frames if f["fn"] != GLOBALS)
 
 def snapshot():
-    read_log(); objs = {}; frames = []; gsal = None
+    read_log(); invalidate(); load_mem(); objs = {}; frames = []; gsal = None
+    _objs[0] = objs; del _stack[:]
     f = gdb.newest_frame()
     while f is not None:
         sal = f.find_sal(); fk = file_key(sal)
@@ -549,7 +625,7 @@ def snapshot():
                 b = f.block()
                 while b and not b.is_global:
                     for s in b:
-                        if (s.is_variable or s.is_argument) and s.name not in loc: loc[s.name] = read_val(s.value(f), objs)
+                        if (s.is_variable or s.is_argument) and s.name not in loc: loc[s.name] = read_top(s.value(f), objs)
                     if b.function: break
                     b = b.superblock
             except gdb.error: pass
@@ -561,7 +637,7 @@ def snapshot():
         if g: frames.append({"fn": GLOBALS, "file": "main", "line": 0, "locals": g})
     # Objects no longer reachable from any local stay visible (leaks, detached nodes): re-read by remembered type.
     for b, i in list(allocs.items()):
-        if i["state"] == "LIVE" and hx(b) not in objs and b in known: read_heap(b, known[b], objs)
+        if i["state"] == "LIVE" and hx(b) not in objs and b in known: _stack.append((b, known[b], False)); drain(objs)
     for b, i in allocs.items():
         if i["state"] == "FREED" and b in known: objs.setdefault(hx(b), {"type": tname(known[b]), "state": "FREED", "size": i["size"]})
     return {"frames": frames, "objects": objs}
@@ -576,6 +652,7 @@ def diff(old, new):
     ev = []
     for a, o in new["objects"].items():
         p = old["objects"].get(a)
+        if o is p: continue                          # the same cached entry as at the previous stop: nothing changed
         if o["state"] == "LIVE" and (p is None or p["state"] != "LIVE"):
             e = {"type": "object_created", "addr": a, "obj_type": o["type"], "size": o["size"]}
             if "fields" in o: e["fields"] = o["fields"]
