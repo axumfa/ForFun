@@ -17,7 +17,7 @@ export interface SNode {
   tip?: string;                   // hover text with the full content when the label had to be shortened
   ref?: string;                   // id (heap address) of the object this cell/element points at, for pointer-chasing across scenes (no edge is drawn)
 }
-export type EdgeKind = "next" | "prev" | "left" | "right" | "child" | "ptr" | "edge" | "bucket";
+export type EdgeKind = "next" | "prev" | "left" | "right" | "child" | "ptr" | "edge" | "bucket" | "fold";   // fold: links a placeholder of hidden nodes (viewer only; not a pointer)
 export interface SEdge { id: string; from: string; to: string; kind: EdgeKind; label?: string; changed?: boolean; directed: boolean; }
 /** A named variable/field that points into the scene (or is null/dangling). Never invented: comes from observed pointer values. */
 export interface SPointer { name: string; target: string | null; state: "live" | "null" | "dangling"; }
