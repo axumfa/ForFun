@@ -152,6 +152,11 @@
           "type": "boolean",
           "default": true,
           "description": "If the file does not link on its own (undefined references), also compile and link the other .c/.cpp files in its folder that do not define main. A file that links alone is built alone."
+        },
+        "dsv.maxDepth": {
+          "type": "number",
+          "default": 300,
+          "description": "Deepest call stack (calls of your own functions) before the trace stops with 'recursion too deep'. Catches infinite recursion early; raise it for intended deep recursion. 0 = no limit."
         }
       }
     }

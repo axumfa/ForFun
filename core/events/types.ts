@@ -88,7 +88,7 @@ export interface Step {
   events: TraceEvent[];
 }
 
-export type EndReason = "exited" | "step_limit" | "error" | "crashed" | "stalled" | "timeout";
+export type EndReason = "exited" | "step_limit" | "error" | "crashed" | "stalled" | "timeout" | "depth_limit";
 export interface EndRecord {
   kind: "end"; schema: number; reason: EndReason; exitCode: number | null;
   message?: string; signal?: string; line?: number; doubleFrees?: string[];
@@ -96,6 +96,8 @@ export interface EndRecord {
   file?: FileKey;
   /** crashed by an uncaught C++ exception (set by the runner from libstdc++'s "terminate called after throwing an instance of 'T' / what(): ..." on the program's stderr). */
   exception?: { type: string; what?: string };
+  /** depth_limit: the function that went too deep and the user stack depth reached. */
+  fn?: string; depth?: number;
   /** v5, optional: how sub-line stepping went (`note` = why it was off / not verified; `truncated` = lines that exceeded the per-line budget and were read whole). */
   subStep?: { enabled: boolean; arch: string | null; subSteps: number; dropped: number; truncatedLines: number; budgetExceeded: boolean; armedAtEnd: number; truncated?: [string, number][]; droppedByLine?: [number, number][]; disarmedLines?: [string, number][]; note?: string };
 }

@@ -32,7 +32,7 @@ export function Controls(p: { history: History; pb: Playback }) {
       </div>
       <span className="counter">step {h.length ? pb.index + 1 : 0}/{h.length}{h.steps[pb.index]?.sub ? <small title="intermediate state inside one source line"> · inside line (statement {h.steps[pb.index]!.sub})</small> : null}</span>
       {cut && <span className="status stalled" title={cutText}>⚠ {cutText}</span>}
-      <span className={`status ${end?.reason ?? ""}`}>{end ? ({ exited: `exited (${end.exitCode})`, step_limit: "⚠ truncated: step limit", crashed: end.exception ? `✖ uncaught exception ${end.exception.type}` : `✖ crashed: ${end.signal}`, stalled: "⚠ stalled", timeout: "⚠ time limit", error: `✖ ${end.message ?? "error"}` } as Record<string, string>)[end.reason] : ""}</span>
+      <span className={`status ${end?.reason ?? ""}`}>{end ? ({ exited: `exited (${end.exitCode})`, step_limit: "⚠ truncated: step limit", crashed: end.exception ? `✖ uncaught exception ${end.exception.type}` : `✖ crashed: ${end.signal}`, stalled: "⚠ stalled", depth_limit: "⚠ recursion too deep", timeout: "⚠ time limit", error: `✖ ${end.message ?? "error"}` } as Record<string, string>)[end.reason] : ""}</span>
     </footer>
   );
 }
