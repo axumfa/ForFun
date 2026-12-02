@@ -72,7 +72,7 @@ export async function visualize(ctx: vscode.ExtensionContext, log: Logger): Prom
       return runTrace(file, readConfig(ctx, entry, file), undefined, ac.signal);
     });
     log.info("trace.ok", { file, linked: r.linkedFiles, steps: r.trace.steps.length, end: r.trace.end?.reason, ms: Date.now() - t0, entry: entry ? pick.name : "main" });
-    panel.post({ type: "trace", id: Date.now(), fileName: path.basename(file), sources: r.sources, trace: r.trace, programOutput: r.programOutput });
+    panel.post({ type: "trace", id: Date.now(), fileName: path.basename(file), sources: r.sources, trace: r.trace, programOutput: r.programOutput, programStderr: r.programStderr });
   } catch (e) {
     const message = e instanceof RunnerError ? e.message : `Unexpected error: ${String(e)}`;
     log.error("trace.failed", { file, message, ms: Date.now() - t0 });

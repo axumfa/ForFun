@@ -58,3 +58,4 @@ button.link { background:none; border:0; color: var(--acc); cursor:pointer; padd
 .viewtoggle button { font-size:11px; padding:1px 8px; border:0; background:transparent; color:inherit; cursor:pointer; }
 .viewtoggle button.on { background: var(--vscode-button-background, #0e639c); color: var(--vscode-button-foreground, #fff); }
 .viewtoggle button:disabled { opacity:.45; cursor:not-allowed; }
+pre.stderr { color: var(--bad); white-space: pre-wrap; }

@@ -9,7 +9,7 @@ import { Inspector, Insights, SourcePanel, StepPanel, Variables } from "./Panels
 
 type Tab = "step" | "vars" | "inspect" | "insights";
 export type StlView = Record<string, "logical" | "internal">;
-export interface ViewerProps { stlView?: StlView; onStlView?(key: string, mode: "logical" | "internal"): void; fileName: string; sources: Record<string, string>; trace: Trace; programOutput: string; initialStep?: number; onStep?(file: FileKey, line: number): void; }
+export interface ViewerProps { stlView?: StlView; onStlView?(key: string, mode: "logical" | "internal"): void; fileName: string; sources: Record<string, string>; trace: Trace; programOutput: string; programStderr?: string; initialStep?: number; onStep?(file: FileKey, line: number): void; }
 
 export function Viewer(p: ViewerProps) {
   const history = useMemo(() => new History(p.trace), [p.trace]);
@@ -31,7 +31,7 @@ export function Viewer(p: ViewerProps) {
     window.addEventListener("keydown", k);
     return () => window.removeEventListener("keydown", k);
   });
-  if (!state) return <div className="note">The program ran, but no line of this file was executed. {p.programOutput && <pre>{p.programOutput}</pre>}</div>;
+  if (!state) return <div className="note">The program ran, but no line of this file was executed. {p.programOutput && <pre>{p.programOutput}</pre>}{p.programStderr && <pre className="stderr">{p.programStderr}</pre>}</div>;
   // A pointer cell selects its pointee when that object is drawn in some scene, else the cell itself.
   const pickNode = (id: string | null, fallback?: string) => { const shown = id !== null && scenes.some((s) => s.nodes.some((n) => n.id === id)); setSel(id === null ? null : shown ? id : fallback ?? id); if (id) setTab("inspect"); };
   return (
@@ -48,6 +48,7 @@ export function Viewer(p: ViewerProps) {
         {tab === "inspect" && <Inspector state={state} scenes={scenes} selected={sel} onJump={pb.setIndex} />}
         {tab === "insights" && <Insights history={history} sources={p.sources} onJump={pb.setIndex} />}
         {p.programOutput && <details><summary>Program output</summary><pre>{p.programOutput}</pre></details>}
+        {p.programStderr && <details open={p.trace.end?.reason === "crashed"}><summary>Program errors (stderr)</summary><pre className="stderr">{p.programStderr}</pre></details>}
       </aside>
       <Controls history={history} pb={pb} />
     </div>
