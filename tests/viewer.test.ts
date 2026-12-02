@@ -69,3 +69,15 @@ test("viewer: a multi-file trace has one tab per file (the visualized file under
     assert.match(html, /class="line current"><span class="ln">5<\/span><span class="src">[^<]*(<[^>]+>[^<]*)*n-&gt;val = v;/, "line 5 of list.c is the current line");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("viewer: an uncaught exception is named in the status bar, and the program's stderr is shown (open, since it crashed)", async () => {
+  const Viewer = await loadViewer();
+  const dir = fs.mkdtempSync(path.join(root, "tests", ".tmp-exc-"));
+  try {
+    fs.writeFileSync(path.join(dir, "t.cpp"), "#include <stdexcept>\nint main() {\n  int x = 1;\n  if (x) throw std::logic_error(\"bad\");\n  return 0;\n}\n");
+    const r = await runTrace(path.join(dir, "t.cpp"), cfg);
+    const html = renderToStaticMarkup(createElement(Viewer, { fileName: "t.cpp", sources: r.sources, trace: r.trace, programOutput: r.programOutput, programStderr: r.programStderr, initialStep: r.trace.steps.length - 1 }));
+    assert.match(html, /uncaught exception std::logic_error/);
+    assert.match(html, /<details open=""><summary>Program errors \(stderr\)<\/summary><pre class="stderr">terminate called after throwing an instance of &#x27;std::logic_error&#x27;/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
