@@ -59,3 +59,5 @@ button.link { background:none; border:0; color: var(--acc); cursor:pointer; padd
 .viewtoggle button.on { background: var(--vscode-button-background, #0e639c); color: var(--vscode-button-foreground, #fff); }
 .viewtoggle button:disabled { opacity:.45; cursor:not-allowed; }
 pre.stderr { color: var(--bad); white-space: pre-wrap; }
+.edge.fold path { stroke-dasharray: 5 4; opacity: .7; } .node.box.unused rect { stroke-dasharray: 4 3; }
+.fold, .zoom { font-size: 12px; opacity: .85; } .fold button, .zoom button { font-size: 11px; padding: 0 6px; margin-left: 4px; }
