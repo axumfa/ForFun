@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { runTrace, RunnerError, languageOf, resolveStdinFile, userFilePath, type RunnerConfig } from "../execution/runner.ts";
+import * as fs from "node:fs";
+import { runTrace, RunnerError, languageOf, resolveStdinFile, userFilePath, type CompilerDiagnostic, type RunnerConfig } from "../execution/runner.ts";
 import { VisualizerPanel } from "../communication/panel.ts";
 import { analyzeSource } from "../../../core/analysis/static.ts";
 import { setupTemplate, setupPrompt } from "./templates.ts";
@@ -35,7 +36,22 @@ function choose(doc: vscode.TextDocument, cursor: vscode.Position): Thenable<Pic
   return vscode.window.showQuickPick(items, { title: "Visualize which code?", placeHolder: "Pick main, a function or a class to call from a generated driver" });
 }
 
-export async function visualize(ctx: vscode.ExtensionContext, log: Logger): Promise<void> {
+/** Compile errors as editor diagnostics (squiggles + Problems panel), grouped by file; files that do not exist (the generated driver) are skipped. */
+function showDiagnostics(coll: vscode.DiagnosticCollection, list: CompilerDiagnostic[]): number {
+  const byFile = new Map<string, vscode.Diagnostic[]>();
+  for (const d of list) {
+    if (!fs.existsSync(d.file)) continue;
+    const line = Math.max(d.line - 1, 0), col = Math.max(d.col - 1, 0);
+    const sev = d.severity === "error" ? vscode.DiagnosticSeverity.Error : d.severity === "warning" ? vscode.DiagnosticSeverity.Warning : vscode.DiagnosticSeverity.Information;
+    const diag = new vscode.Diagnostic(new vscode.Range(line, d.col ? col : 0, line, d.col ? col + 1 : Number.MAX_SAFE_INTEGER), d.message, sev);
+    diag.source = "dsv (gcc)";
+    byFile.set(d.file, [...(byFile.get(d.file) ?? []), diag]);
+  }
+  for (const [f, ds] of byFile) coll.set(vscode.Uri.file(f), ds);
+  return byFile.size;
+}
+
+export async function visualize(ctx: vscode.ExtensionContext, log: Logger, diagnostics?: vscode.DiagnosticCollection): Promise<void> {
   const editor = vscode.window.activeTextEditor;
   if (!editor || editor.document.isUntitled || !/^(cpp|c)$/.test(editor.document.languageId)) {
     void vscode.window.showErrorMessage("Data Structure Visualizer: open a saved C or C++ file first.");
@@ -66,6 +82,7 @@ export async function visualize(ctx: vscode.ExtensionContext, log: Logger): Prom
     for (const ed of vscode.window.visibleTextEditors) ed.setDecorations(deco, target && ed.document.uri.fsPath === target ? [new vscode.Range(m.line - 1, 0, m.line - 1, 0)] : []);
   };
   const t0 = Date.now();
+  diagnostics?.clear();
   try {
     const r = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Tracing execution", cancellable: true }, (_p, token) => {
       const ac = new AbortController(); token.onCancellationRequested(() => ac.abort());
@@ -74,7 +91,8 @@ export async function visualize(ctx: vscode.ExtensionContext, log: Logger): Prom
     log.info("trace.ok", { file, linked: r.linkedFiles, steps: r.trace.steps.length, end: r.trace.end?.reason, ms: Date.now() - t0, entry: entry ? pick.name : "main" });
     panel.post({ type: "trace", id: Date.now(), fileName: path.basename(file), sources: r.sources, trace: r.trace, programOutput: r.programOutput, programStderr: r.programStderr });
   } catch (e) {
-    const message = e instanceof RunnerError ? e.message : `Unexpected error: ${String(e)}`;
+    let message = e instanceof RunnerError ? e.message : `Unexpected error: ${String(e)}`;
+    if (diagnostics && e instanceof RunnerError && e.diagnostics && showDiagnostics(diagnostics, e.diagnostics) > 0) message += "\n(The errors are also marked in the editor and listed in the Problems panel.)";
     log.error("trace.failed", { file, message, ms: Date.now() - t0 });
     panel.post({ type: "error", message });
   }

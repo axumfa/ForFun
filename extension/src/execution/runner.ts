@@ -38,7 +38,26 @@ export interface RunnerConfig {
   entry?: { setup: string };
 }
 
-export class RunnerError extends Error {}
+/** One gcc/ld message about the user's code (shown as an editor diagnostic). `col` 0 = whole line (the linker gives no column). */
+export interface CompilerDiagnostic { file: string; line: number; col: number; severity: "error" | "warning" | "note"; message: string; }
+
+export class RunnerError extends Error {
+  /** Compile/link errors: the messages located in source files (the full text stays in `message`). */
+  diagnostics?: CompilerDiagnostic[];
+  constructor(message: string, diagnostics?: CompilerDiagnostic[]) { super(message); if (diagnostics?.length) this.diagnostics = diagnostics; }
+}
+
+/** gcc's "file:line:col: error|warning|note|fatal error: text" and ld's "file:line:(.text+0x..): text" lines, in order. Other lines (context, carets, "In function") are skipped. */
+export function parseCompilerDiagnostics(text: string): CompilerDiagnostic[] {
+  const out: CompilerDiagnostic[] = [];
+  for (const ln of text.split("\n")) {
+    const m = /^(.+?):(\d+):(\d+): (fatal error|error|warning|note): (.*)$/.exec(ln);
+    if (m) { out.push({ file: m[1]!, line: Number(m[2]), col: Number(m[3]), severity: m[4] === "fatal error" ? "error" : (m[4] as CompilerDiagnostic["severity"]), message: m[5]! }); continue; }
+    const l = /^(.+?):(\d+):\([^)]*\): (.*)$/.exec(ln);
+    if (l) out.push({ file: l[1]!, line: Number(l[2]), col: 0, severity: "error", message: l[3]! });
+  }
+  return out;
+}
 
 /** True when `unshare -r -n` works (user+network namespace). Probed once; isolation is best-effort, not a sandbox. */
 const NETNS_OK = (() => { try { return spawnSync("unshare", ["-r", "-n", "true"], { stdio: "ignore" }).status === 0; } catch { return false; } })();
@@ -210,13 +229,13 @@ export async function runTrace(sourceFile: string, cfg: RunnerConfig, workRoot =
       for (const [i, f] of units.entries()) {
         const l = languageOf(f), o = path.join(work, `obj${i}.o`), r = await exec(ccFor(l), [...flagsFor(l), ...forced, "-c", "-o", o, f], ctl);
         if (r.timedOut) throw new RunnerError(`compilation of ${path.basename(f)} timed out`);
-        if (r.code !== 0) throw new RunnerError(`compilation failed:\n${r.stderr}`);
+        if (r.code !== 0) throw new RunnerError(`compilation failed:\n${r.stderr}`, parseCompilerDiagnostics(r.stderr));
         objs.push(o);
       }
       const anyCpp = units.some((f) => languageOf(f) !== "c");
       const r = await exec(anyCpp ? cfg.compiler : (cfg.cCompiler ?? "gcc"), [...(anyCpp ? [`-std=${cfg.std}`] : []), "-o", prog, ...objs, ...(anyCpp ? [] : ["-lm"])], ctl);
       if (r.timedOut) throw new RunnerError("linking timed out");
-      if (r.code !== 0) throw new RunnerError(`compilation failed:\n${r.stderr}` + (/multiple definition of .main./.test(r.stderr) ? `\n${MAIN_TWICE_HINT}` : ""));
+      if (r.code !== 0) throw new RunnerError(`compilation failed:\n${r.stderr}` + (/multiple definition of .main./.test(r.stderr) ? `\n${MAIN_TWICE_HINT}` : ""), parseCompilerDiagnostics(r.stderr));
       linkedFiles = extras.map((f) => path.basename(f));
     };
     if (explicit) await buildMulti(explicit);
@@ -227,7 +246,7 @@ export async function runTrace(sourceFile: string, cfg: RunnerConfig, workRoot =
         const undef = /undefined reference to|undefined symbol/.test(c1.stderr);
         const sibs = undef && cfg.linkSiblings !== false ? discoverSiblings(sourceFile) : [];
         if (sibs.length) await buildMulti(sibs);
-        else throw new RunnerError(`compilation failed:\n${c1.stderr}` + (undef ? `\n${SOURCES_HINT}` : ""));
+        else throw new RunnerError(`compilation failed:\n${c1.stderr}` + (undef ? `\n${SOURCES_HINT}` : ""), parseCompilerDiagnostics(c1.stderr));
       }
     }
     const c2 = await exec(cfg.compiler, ["-std=c++17", "-O1", "-shared", "-fPIC", "-o", shim, path.join(cfg.engineDir, "runtime", "shim.cpp")],
