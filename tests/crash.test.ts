@@ -136,3 +136,27 @@ test("a crash inside another user file names that file and line", async () => {
   const crash = findings(h, fs.readFileSync(path.join(dir, "main.c"), "utf8").split("\n")).find((f) => f.code === "crash");
   assert.match(crash?.message ?? "", /received SIGSEGV at list\.c:3/, crash?.message);
 });
+
+// --- runaway recursion and compile errors ---
+test("runaway recursion stops at the depth limit (dsv.maxDepth) with the function and line, instead of running into the time limit", async () => {
+  const code = `int f(int n) {
+  int x = n + 1;
+  return f(x) + 1;
+}
+int main() {
+  return f(0);
+}
+`;
+  const t0 = Date.now(), r = await runTrace(src("runaway.cpp", code), { ...cfg, maxDepth: 40 }), h = new History(r.trace);
+  const end = r.trace.end!;
+  assert.equal(end.reason, "depth_limit", JSON.stringify(end)); assert.equal(end.file, "main"); assert.ok(end.line === 2 || end.line === 3, String(end.line));
+  assert.match(end.message ?? "", /deeper than 40 calls in f/);
+  assert.ok(Date.now() - t0 < 30000, "well before the time limit");
+  const w = findings(h, code.split("\n")).find((f) => f.code === "depth");
+  assert.match(w?.message ?? "", /f calls itself more than 40 levels deep/, w?.message);
+});
+
+test("recursion below the depth limit runs to the end", async () => {
+  const r = await runTrace(src("depth_ok.cpp", "int sum(int n) {\n  return n == 0 ? 0 : n + sum(n - 1);\n}\nint main() {\n  return sum(30) - 465;\n}\n"), { ...cfg, maxDepth: 40 });
+  assert.equal(r.trace.end?.reason, "exited"); assert.equal(r.trace.end?.exitCode, 0);
+});

@@ -8,6 +8,7 @@ E = os.environ
 MAX_STEPS = int(E.get("DSV_MAX_STEPS", "20000"))
 STALL_SECONDS = float(E.get("DSV_STALL_SECONDS", "3"))      # max wall time inside ONE gdb `step`
 MAX_OBJECTS = int(E.get("DSV_MAX_OBJECTS", "3000"))
+MAX_DEPTH = int(E.get("DSV_MAX_DEPTH", "300"))       # user frames; deeper ends the trace as depth_limit (runaway recursion). 0 = no limit
 MAX_ELEMS = 512
 # Heap objects are read by an iterative worklist (M13), so a list/tree chain no longer costs Python stack; the limit only bounds the nesting inside one
 # value (structs in structs, STL entries). DSV_TEST_RECURSION_LIMIT: test hook (a low limit proves chains do not recurse).
@@ -888,6 +889,14 @@ gdb.events.stop.connect(on_stop); gdb.events.exited.connect(on_exit)
 def exit_code():
     return exit_info[0]
 
+def depth_end(cur):
+    """Runaway recursion: every stop reads every frame, so a deep stack makes each stop slower and the run would end at the time limit, far from the cause."""
+    d = user_depth(cur["frames"])
+    if not MAX_DEPTH or d <= MAX_DEPTH: return False
+    fr = cur["frames"][0]
+    end("depth_limit", None, "recursion deeper than %d calls in %s (infinite recursion? if it is intended, raise dsv.maxDepth)" % (MAX_DEPTH, fr["fn"]), line=fr["line"], file=fr["file"], fn=fr["fn"], depth=d)
+    return True
+
 def crash_end(prev, n):
     """A fatal signal stopped the program: record the state at the innermost user frame and end. Called after EVERY way the program can stop (step,
     finish, an error while a signal is pending): the program is never resumed after it (resuming would deliver the signal and let it die unseen,
@@ -941,6 +950,7 @@ def main():
                     if col > 0: rec["col"] = col
                     write(rec)
                     n += 1; prev = cur
+                    if depth_end(cur): return
                 hit = None
             else:
                 subk = 0; col = 0
@@ -951,6 +961,7 @@ def main():
                 if col > 0: rec["col"] = col                # the first statement of a split line
                 write(rec)
                 n += 1; prev = cur
+                if depth_end(cur): return
             stalled[0] = False; deadline[0] = time.time() + STALL_SECONDS
             try: out = gdb.execute("step", to_string=True)
             finally: deadline[0] = None

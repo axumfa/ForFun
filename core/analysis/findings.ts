@@ -33,6 +33,10 @@ export function findings(h: History, sourceLines: string[]): Finding[] {
     out.push({ severity: "error", code: "crash", step: last, line: end.line, message: `Program ${what} at ${where}${quoted}.` + (nulls.length ? ` Pointer ${nulls.map((n) => `'${n}'`).join(", ")} is nullptr at that moment.` : "") });
   }
   for (const a of end?.doubleFrees ?? []) out.push({ severity: "error", code: "double-free", message: `Memory at ${a} was freed more than once.` });
+  if (end?.reason === "depth_limit") {
+    const where = !end.line ? "" : !end.file || end.file === "main" ? ` (line ${end.line})` : ` (${end.file}:${end.line})`;
+    out.push({ severity: "warning", code: "depth", step: last, line: end.line, message: `${end.fn ?? "A function"} calls itself more than ${(end.depth ?? 1) - 1} levels deep${where}: probably an infinite recursion (a missing or unreachable base case). If the depth is intended, raise dsv.maxDepth.` });
+  }
   if (end?.reason === "step_limit") out.push({ severity: "warning", code: "truncated", message: "Trace truncated at the step limit; later behaviour is not shown." });
   if (end?.reason === "stalled") out.push({ severity: "warning", code: "stalled", line: end.line, message: end.message ?? "Execution stalled on one line." });
   if (end?.reason === "timeout") out.push({ severity: "warning", code: "timeout", message: end.message ?? "Time limit reached." });

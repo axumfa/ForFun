@@ -23,6 +23,8 @@ export interface RunnerConfig {
   isolateNetwork: boolean;  // run inside a new network namespace when the OS allows it
   /** "auto": run the traced program inside bubblewrap when it works (read-only filesystem, private /tmp, $HOME hidden, no network/IPC/PID sharing). Absent = "off". */
   sandbox?: "off" | "auto";
+  /** Deepest call stack (frames of user code) before the trace ends as `depth_limit` (runaway recursion). Default 300; 0 = no limit. */
+  maxDepth?: number;
   /** Command-line arguments of the traced program (argv[1..]); passed literally, no shell interpretation. No newline, carriage return or NUL (they would be extra debugger commands). */
   args?: string[];
   /** Text fed to the program's stdin. Default: empty (EOF). `stdinFile` (a path, read by the extension, not by the program) wins over `stdin`. At most 1 MiB. */
@@ -236,7 +238,7 @@ export async function runTrace(sourceFile: string, cfg: RunnerConfig, workRoot =
     const stdinPath = path.join(work, "stdin.txt");
     fs.writeFileSync(stdinPath, input.stdin);
     const env: NodeJS.ProcessEnv = { ...process.env, DSV_SRC: sourceFile, DSV_USER_DIR: path.dirname(sourceFile), DSV_STDIN: stdinPath, DSV_ARGS: JSON.stringify(input.args), DSV_OUT: traceOut, DSV_ALLOC_LOG: path.join(work, "alloc.log"),
-      DSV_SHIM: shim, DSV_PROG_OUT: progOut, DSV_PROG_ERR: progErr, DSV_MAX_STEPS: String(cfg.maxSteps),
+      DSV_SHIM: shim, DSV_PROG_OUT: progOut, DSV_PROG_ERR: progErr, DSV_MAX_STEPS: String(cfg.maxSteps), DSV_MAX_DEPTH: String(cfg.maxDepth ?? 300),
       DSV_TRACER_DIR: path.join(cfg.engineDir, "debugger"), DSV_SUBSTEP: cfg.subSteps === false ? "0" : "1",
       DSV_SUBSTEP_LINE: String(cfg.maxSubStepsPerLine ?? 64), DSV_SUBSTEP_RUN: String(cfg.maxSubStepsPerRun ?? 5000) };
     if (driverPath) env.DSV_DRIVER = driverPath;
