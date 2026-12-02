@@ -26,9 +26,11 @@ export function findings(h: History, sourceLines: string[]): Finding[] {
   if (!h.length) return [{ severity: "warning", code: "no-steps", message: "No line of the selected file was executed." }];
   const last = h.length - 1, s = h.stateAt(last);
   if (end?.reason === "crashed") {
-    const text = sourceLines[(end.line ?? 0) - 1] ?? "";
+    const inMain = !end.file || end.file === "main", text = inMain ? sourceLines[(end.line ?? 0) - 1] ?? "" : "";
+    const where = inMain ? `line ${end.line}` : `${end.file}:${end.line}`, quoted = text.trim() ? `: \`${text.trim()}\`` : "";
+    const what = end.exception ? `ended with an uncaught exception ${end.exception.type}${end.exception.what !== undefined ? ` (${JSON.stringify(end.exception.what)})` : ""}` : `received ${end.signal ?? "a fatal signal"}`;
     const nulls = Object.entries(s.frames[0]?.locals ?? {}).filter(([k, v]) => isPtr(v) && v.kind === "null" && new RegExp(`(\\b${k}\\s*->|\\*\\s*${k}\\b|\\b${k}\\s*\\[)`).test(text)).map(([k]) => k);
-    out.push({ severity: "error", code: "crash", step: last, line: end.line, message: `Program received ${end.signal ?? "a fatal signal"} at line ${end.line}: \`${text.trim()}\`.` + (nulls.length ? ` Pointer ${nulls.map((n) => `'${n}'`).join(", ")} is nullptr at that moment.` : "") });
+    out.push({ severity: "error", code: "crash", step: last, line: end.line, message: `Program ${what} at ${where}${quoted}.` + (nulls.length ? ` Pointer ${nulls.map((n) => `'${n}'`).join(", ")} is nullptr at that moment.` : "") });
   }
   for (const a of end?.doubleFrees ?? []) out.push({ severity: "error", code: "double-free", message: `Memory at ${a} was freed more than once.` });
   if (end?.reason === "step_limit") out.push({ severity: "warning", code: "truncated", message: "Trace truncated at the step limit; later behaviour is not shown." });

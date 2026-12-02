@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
-import { runTrace } from "../extension/src/execution/runner.ts";
+import { runTrace, uncaughtException } from "../extension/src/execution/runner.ts";
 import { History } from "../core/snapshots/history.ts";
 import { findings } from "../core/analysis/findings.ts";
 import { cfg } from "./helpers.ts";
@@ -70,4 +70,69 @@ test("defence in depth: even if the armed addresses come out wrong, no breakpoin
     assert.equal(sub(r).subSteps, 0, "the line was read whole");
     assert.equal(r.trace.end?.reason, "exited"); assert.equal(r.trace.end?.exitCode, 4, "the program ran unmodified");
   } finally { delete process.env.DSV_TEST_ARM_SHIFT; }
+});
+
+// --- crash reporting: uncaught exceptions, stdout/stderr around a crash ---
+test("an uncaught C++ exception is a crash at the throw line, with the exception's type and what(); the program is not resumed after its SIGABRT", async () => {
+  const { r, h, lines } = await trace("uncaught.cpp", `#include <stdexcept>
+int f(int x) {
+  if (x > 2) throw std::runtime_error("too big");
+  return x;
+}
+int main() {
+  int s = 0;
+  for (int i = 0; i < 5; i++) s += f(i);
+  return s;
+}
+`);
+  const end = r.trace.end!;
+  assert.equal(end.reason, "crashed", JSON.stringify(end)); assert.equal(end.signal, "SIGABRT"); assert.equal(end.line, 3);
+  assert.deepEqual(end.exception, { type: "std::runtime_error", what: "too big" });
+  assert.match(r.programStderr, /terminate called after throwing an instance of 'std::runtime_error'/);
+  const crash = findings(h, lines).find((f) => f.code === "crash");
+  assert.match(crash?.message ?? "", /uncaught exception std::runtime_error \("too big"\)/, crash?.message);
+});
+
+test("output printed before a crash is not lost (stdout is unbuffered), with or without a newline", async () => {
+  const { r } = await trace("abort_out.c", `#include <stdio.h>
+#include <stdlib.h>
+int main(void) {
+  printf("before\\n");
+  printf("no newline");
+  abort();
+}
+`);
+  assert.equal(r.trace.end?.reason, "crashed"); assert.equal(r.programOutput, "before\nno newline");
+});
+
+test("the program's stderr is captured on its own, apart from stdout", async () => {
+  const { r } = await trace("stderr.cpp", `#include <cstdio>
+#include <iostream>
+int main() {
+  std::printf("out\\n");
+  std::fprintf(stderr, "warn %d\\n", 1);
+  std::cerr << "cerr line" << std::endl;
+  return 0;
+}
+`);
+  assert.equal(r.programOutput, "out\n"); assert.equal(r.programStderr, "warn 1\ncerr line\n");
+});
+
+test("uncaughtException: parses libstdc++'s terminate message (with or without what())", () => {
+  assert.deepEqual(uncaughtException("terminate called after throwing an instance of 'std::out_of_range'\n  what():  vector::_M_range_check: __n (which is 5) >= this->size() (which is 3)\n"),
+    { type: "std::out_of_range", what: "vector::_M_range_check: __n (which is 5) >= this->size() (which is 3)" });
+  assert.deepEqual(uncaughtException("terminate called after throwing an instance of 'int'\n"), { type: "int" });
+  assert.equal(uncaughtException("terminate called without an active exception\n"), undefined);
+  assert.equal(uncaughtException(""), undefined);
+});
+
+test("a crash inside another user file names that file and line", async () => {
+  const dir = fs.mkdtempSync(path.join(tmp, "mf-"));
+  fs.writeFileSync(path.join(dir, "list.h"), "typedef struct Node { int val; struct Node *next; } Node;\nint second(Node *h);\n");
+  fs.writeFileSync(path.join(dir, "list.c"), "#include \"list.h\"\nint second(Node *h) {\n  return h->next->val;\n}\n");
+  fs.writeFileSync(path.join(dir, "main.c"), "#include \"list.h\"\nint main(void) {\n  Node a = {1, 0};\n  return second(&a);\n}\n");
+  const r = await runTrace(path.join(dir, "main.c"), cfg), h = new History(r.trace);
+  assert.equal(r.trace.end?.reason, "crashed"); assert.equal(r.trace.end?.file, "list.c"); assert.equal(r.trace.end?.line, 3);
+  const crash = findings(h, fs.readFileSync(path.join(dir, "main.c"), "utf8").split("\n")).find((f) => f.code === "crash");
+  assert.match(crash?.message ?? "", /received SIGSEGV at list\.c:3/, crash?.message);
 });

@@ -83,7 +83,7 @@ function exec(cmd: string, args: string[], opts: { cwd: string; env?: NodeJS.Pro
   });
 }
 
-export interface RunResult { trace: Trace; programOutput: string; log: string; traceBytes: number; sandbox: "bwrap" | "netns" | "none"; sources: Record<string, string>; /** Base names of the extra files compiled and linked (multi-file projects); [] for a single file. */ linkedFiles: string[]; }
+export interface RunResult { trace: Trace; programOutput: string; /** What the program wrote to stderr (apart from stdout). */ programStderr: string; log: string; traceBytes: number; sandbox: "bwrap" | "netns" | "none"; sources: Record<string, string>; /** Base names of the extra files compiled and linked (multi-file projects); [] for a single file. */ linkedFiles: string[]; }
 
 /** C for `.c`; everything else (.cpp .cc .cxx .C, and anything unknown) is C++. The comparison is case-sensitive: `.C` is C++. */
 export type Lang = "c" | "c++";
@@ -153,6 +153,12 @@ export function userFilePath(sourceFile: string, key: string): string | undefine
   if (key === "driver") return undefined;
   const dir = path.resolve(path.dirname(sourceFile)), f = path.resolve(dir, key);
   return f.startsWith(dir + path.sep) ? f : undefined;
+}
+
+/** libstdc++'s report of an uncaught exception on stderr ("terminate called after throwing an instance of 'T'" then "  what():  msg"), or undefined. */
+export function uncaughtException(stderr: string): { type: string; what?: string } | undefined {
+  const m = /terminate called after throwing an instance of '([^'\n]+)'(?:\n\s*what\(\):\s{0,2}(.*))?/.exec(stderr);
+  return m ? { type: m[1]!, ...(m[2] !== undefined ? { what: m[2] } : {}) } : undefined;
 }
 
 /** A `dsv.stdinFile` that is relative is taken relative to the folder of the file being visualized; blank means none. */
@@ -226,11 +232,11 @@ export async function runTrace(sourceFile: string, cfg: RunnerConfig, workRoot =
       { ...lim, timeoutMs: cfg.compileTimeoutMs });
     if (c2.code !== 0) throw new RunnerError(`engine shim build failed:\n${c2.stderr}`);
 
-    const traceOut = path.join(work, "trace.jsonl"), progOut = path.join(work, "program_out.txt");
+    const traceOut = path.join(work, "trace.jsonl"), progOut = path.join(work, "program_out.txt"), progErr = path.join(work, "program_err.txt");
     const stdinPath = path.join(work, "stdin.txt");
     fs.writeFileSync(stdinPath, input.stdin);
     const env: NodeJS.ProcessEnv = { ...process.env, DSV_SRC: sourceFile, DSV_USER_DIR: path.dirname(sourceFile), DSV_STDIN: stdinPath, DSV_ARGS: JSON.stringify(input.args), DSV_OUT: traceOut, DSV_ALLOC_LOG: path.join(work, "alloc.log"),
-      DSV_SHIM: shim, DSV_PROG_OUT: progOut, DSV_MAX_STEPS: String(cfg.maxSteps),
+      DSV_SHIM: shim, DSV_PROG_OUT: progOut, DSV_PROG_ERR: progErr, DSV_MAX_STEPS: String(cfg.maxSteps),
       DSV_TRACER_DIR: path.join(cfg.engineDir, "debugger"), DSV_SUBSTEP: cfg.subSteps === false ? "0" : "1",
       DSV_SUBSTEP_LINE: String(cfg.maxSubStepsPerLine ?? 64), DSV_SUBSTEP_RUN: String(cfg.maxSubStepsPerRun ?? 5000) };
     if (driverPath) env.DSV_DRIVER = driverPath;
@@ -249,6 +255,9 @@ export async function runTrace(sourceFile: string, cfg: RunnerConfig, workRoot =
       else throw new RunnerError(`trace is incomplete (no end record); the debugger likely crashed:\n${r.stderr.slice(-2000)}`);
     }
     const programOutput = fs.existsSync(progOut) ? fs.readFileSync(progOut, "utf8").slice(0, cfg.maxOutputBytes) : "";
+    const programStderr = fs.existsSync(progErr) ? fs.readFileSync(progErr, "utf8").slice(0, cfg.maxOutputBytes) : "";
+    const ex = trace.end?.reason === "crashed" && trace.end.signal === "SIGABRT" ? uncaughtException(programStderr) : undefined;
+    if (ex && trace.end) { trace.end.exception = ex; trace.end.message = `uncaught exception ${ex.type}${ex.what !== undefined ? `: ${ex.what}` : ""}`; }
     const sources: Record<string, string> = { main: fs.readFileSync(sourceFile, "utf8") };
     if (driverText) sources.driver = driverText;
     // Other user files the trace stepped through (schema v6 keys are paths relative to the visualized file's folder): ship their text for the source view.
@@ -257,7 +266,7 @@ export async function runTrace(sourceFile: string, cfg: RunnerConfig, workRoot =
       if (!f) continue;
       try { const t = fs.readFileSync(f, "utf8"); if (Buffer.byteLength(t) <= MAX_STDIN_BYTES) sources[k] = t; } catch { /* deleted meanwhile: shown without text */ }
     }
-    return { trace, programOutput, log: r.stderr, traceBytes: raw.length, linkedFiles, sandbox: boxed ? "bwrap" : cfg.isolateNetwork && NETNS_OK ? "netns" : "none", sources };
+    return { trace, programOutput, programStderr, log: r.stderr, traceBytes: raw.length, linkedFiles, sandbox: boxed ? "bwrap" : cfg.isolateNetwork && NETNS_OK ? "netns" : "none", sources };
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }

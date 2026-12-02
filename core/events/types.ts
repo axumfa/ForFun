@@ -92,6 +92,10 @@ export type EndReason = "exited" | "step_limit" | "error" | "crashed" | "stalled
 export interface EndRecord {
   kind: "end"; schema: number; reason: EndReason; exitCode: number | null;
   message?: string; signal?: string; line?: number; doubleFrees?: string[];
+  /** crashed: the file of `line` (a FileKey; absent in older traces = "main"). */
+  file?: FileKey;
+  /** crashed by an uncaught C++ exception (set by the runner from libstdc++'s "terminate called after throwing an instance of 'T' / what(): ..." on the program's stderr). */
+  exception?: { type: string; what?: string };
   /** v5, optional: how sub-line stepping went (`note` = why it was off / not verified; `truncated` = lines that exceeded the per-line budget and were read whole). */
   subStep?: { enabled: boolean; arch: string | null; subSteps: number; dropped: number; truncatedLines: number; budgetExceeded: boolean; armedAtEnd: number; truncated?: [string, number][]; droppedByLine?: [number, number][]; disarmedLines?: [string, number][]; note?: string };
 }
