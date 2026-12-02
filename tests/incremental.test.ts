@@ -57,11 +57,16 @@ int main() {
   assert.equal((obj(at(h, "int r = a->v;"), "a").next as { kind?: string }).kind, "freed", "a->next now points to a freed block");
 });
 
-test("the cache never changes what is recorded: traces with and without it are identical", async () => {
+test("the cache never changes what is recorded: the heap at every step, and the steps, are identical with and without it", async () => {
+  // Compares what the cache can affect (heap objects; locals are never cached). Whole traces are not compared: an uninitialised local can hold
+  // random bytes that differ between two runs (seen on ubuntu-latest: a range-for's hidden __for_range._M_len).
+  const heapAt = (t: Parameters<typeof JSON.stringify>[0] & { steps: unknown[] }) => { const h = new History(t as never); return Array.from({ length: h.length }, (_, i) => JSON.stringify(h.stateAt(i).objects)); };
+  const where = (t: { steps: { file: string; line: number; sub?: number }[] }) => t.steps.map((s) => `${s.file}:${s.line}:${s.sub ?? ""}`);
   for (const ex of ["linked-lists/singly.cpp", "linked-lists/malloc_list.cpp", "linked-lists/doubly.cpp", "binary-trees/bst.cpp", "binary-trees/shared_tree.cpp",
     "hash-tables/chained.cpp", "graphs/dfs_ptr.cpp", "stl/map.cpp", "c/strings_matrix.c", "c/hash.c"]) {
     const f = path.join(root, "examples", ex);
     const cached = await withEnv({ DSV_NO_CACHE: "0" }, () => runTrace(f, cfg)), fresh = await withEnv({ DSV_NO_CACHE: "1" }, () => runTrace(f, cfg));
-    assert.equal(JSON.stringify(cached.trace), JSON.stringify(fresh.trace), ex);
+    assert.deepEqual(where(cached.trace), where(fresh.trace), ex);
+    assert.deepEqual(heapAt(cached.trace), heapAt(fresh.trace), ex);
   }
 });
