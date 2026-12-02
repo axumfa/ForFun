@@ -81,3 +81,20 @@ test("viewer: an uncaught exception is named in the status bar, and the program'
     assert.match(html, /<details open=""><summary>Program errors \(stderr\)<\/summary><pre class="stderr">terminate called after throwing an instance of &#x27;std::logic_error&#x27;/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("viewer: a 60-node list is drawn folded (ends + where `head` points), with 'Show all' and zoom controls; the fold box is dashed and not a pointer", async () => {
+  const Viewer = await loadViewer();
+  const dir = fs.mkdtempSync(path.join(root, "tests", ".tmp-big-"));
+  try {
+    fs.writeFileSync(path.join(dir, "big.cpp"), "struct Node { int val; Node* next; };\nint main() {\n  Node* head = nullptr;\n  for (int i = 0; i < 60; i++) head = new Node{i, head};\n  return 0;\n}\n");
+    const r = await runTrace(path.join(dir, "big.cpp"), cfg);
+    const html = renderToStaticMarkup(createElement(Viewer, { fileName: "big.cpp", sources: r.sources, trace: r.trace, programOutput: r.programOutput, initialStep: r.trace.steps.length - 1 }));
+    assert.match(html, /<span class="fold">\d+ of 60 nodes folded <button[^>]*>Show all<\/button><\/span>/);
+    assert.match(html, /class="val">… \d+<\/text>/, "a placeholder box");
+    assert.match(html, /class="edge fold/, "joined by fold edges");
+    const drawn = (html.match(/class="node box/g) ?? []).length;
+    assert.ok(drawn < 20, `${drawn} boxes drawn`);
+    assert.match(html, /<span class="zoom" role="group" aria-label="Zoom">.*100%.*Fit<\/button><\/span>/);
+    assert.match(html, /<text x="\d+" y="0" class="ptr ">head<\/text>/, "the node head points at stays");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

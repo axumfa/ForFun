@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import type { Scene, SEdge, SNode } from "../../../core/models/scene.ts";
 
 const center = (n: SNode) => ({ x: n.x + n.w / 2, y: n.y + n.h / 2 });
@@ -17,8 +18,12 @@ function edgePath(e: SEdge, a: SNode, b: SNode): { d: string; lx: number; ly: nu
   return { d: `M${sx},${sy} C${mx},${sy + bend + (ty - sy) * 0.1} ${mx},${ty + bend} ${tx},${ty}`, lx: mx, ly: (sy + ty) / 2 + bend / 2 };
 }
 
-export function SceneView(p: { scene: Scene; selected: string | null; onSelect(id: string | null, fallback?: string): void; onView?(key: string, mode: "logical" | "internal"): void }) {
+/** `hidden` > 0: this is a folded view of a scene with `total` nodes (core/adapters/fold.ts); `zoom` scales the drawing (1 = 100%). */
+export interface FoldState { hidden: number; total: number; folded: boolean; toggle(): void; }
+export function SceneView(p: { scene: Scene; selected: string | null; onSelect(id: string | null, fallback?: string): void; onView?(key: string, mode: "logical" | "internal"): void;
+  fold?: FoldState; zoom?: number; onZoom?(z: number): void }) {
   const s = p.scene, byId = new Map(s.nodes.map((n) => [n.id, n]));
+  const fig = useRef<HTMLElement>(null), z = p.zoom ?? 1;
   const mid = `arrow-${s.id.replace(/\W/g, "")}`;
   const ptrsByNode = new Map<string, string[]>();
   for (const q of s.pointers) if (q.target) ptrsByNode.set(q.target, [...(ptrsByNode.get(q.target) ?? []), q.name + (q.state === "dangling" ? " ✗" : "")]);
@@ -27,7 +32,7 @@ export function SceneView(p: { scene: Scene; selected: string | null; onSelect(i
   for (const m of s.markers) markersByNode.set(m.node, [...(markersByNode.get(m.node) ?? []), m.name]);
   const topPad = 16 + 15 * Math.max(1, ...[...ptrsByNode.values()].map((v) => v.length));
   return (
-    <figure className="scene" aria-label={s.title}>
+    <figure className="scene" aria-label={s.title} ref={fig}>
       <figcaption>
         <strong>{s.title}</strong>
         <span className="conf" title={s.reason}>{s.confidence >= 0.9 ? "●" : s.confidence >= 0.6 ? "◐" : "○"} {Math.round(s.confidence * 100)}%</span>
@@ -42,8 +47,19 @@ export function SceneView(p: { scene: Scene; selected: string | null; onSelect(i
           </span>
         )}
         {nulls.length > 0 && <span className="nulls">{nulls.map((q) => `${q.name} = ∅`).join("  ·  ")}</span>}
+        {p.fold && (p.fold.folded
+          ? <span className="fold">{p.fold.hidden} of {p.fold.total} nodes folded <button onClick={p.fold.toggle} title="Draw every node">Show all</button></span>
+          : <span className="fold"><button onClick={p.fold.toggle} title="Hide the nodes no variable points at">Fold</button></span>)}
+        {p.onZoom && (
+          <span className="zoom" role="group" aria-label="Zoom">
+            <button onClick={() => p.onZoom!(Math.max(0.1, z / 1.25))} aria-label="Zoom out">−</button>
+            <button onClick={() => p.onZoom!(1)} title="Actual size">{Math.round(z * 100)}%</button>
+            <button onClick={() => p.onZoom!(Math.min(4, z * 1.25))} aria-label="Zoom in">+</button>
+            <button onClick={() => { const w = fig.current?.clientWidth; if (w) p.onZoom!(Math.min(1, Math.max(0.1, (w - 8) / s.width))); }} title="Fit the width of the panel">Fit</button>
+          </span>
+        )}
       </figcaption>
-      <svg width={s.width} height={s.height + topPad + 18} onClick={() => p.onSelect(null)} role="img">
+      <svg width={s.width * z} height={(s.height + topPad + 18) * z} viewBox={`0 0 ${s.width} ${s.height + topPad + 18}`} onClick={() => p.onSelect(null)} role="img">
         <defs>
           <marker id={mid} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" className="arrow" /></marker>
         </defs>
@@ -61,7 +77,7 @@ export function SceneView(p: { scene: Scene; selected: string | null; onSelect(i
           })}
           {s.nodes.map((n) => (
             <g key={n.id} className={`node ${n.shape} ${n.status} ${n.fill ?? ""} ${p.selected === n.id ? "sel" : ""} ${n.ref && p.selected === n.ref ? "refers" : ""}`} style={{ transform: `translate(${n.x}px,${n.y}px)` }}
-               onClick={(ev) => { ev.stopPropagation(); p.onSelect(n.ref ?? n.id, n.id); }} tabIndex={0} role="button" aria-label={`${n.label} ${n.status}`}>
+               onClick={(ev) => { ev.stopPropagation(); if (n.id.includes(":fold:")) p.fold?.toggle(); else p.onSelect(n.ref ?? n.id, n.id); }} tabIndex={0} role="button" aria-label={`${n.label} ${n.status}`}>
               {n.tip && <title>{n.tip}</title>}
               {n.shape === "circle" ? <>
                 <circle cx={n.w / 2} cy={n.h / 2} r={n.w / 2} />
