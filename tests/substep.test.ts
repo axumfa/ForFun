@@ -68,7 +68,11 @@ test("one-line loop: stops per iteration, loop-condition stops with no change ar
   const r = await trace(code);
   const st = onLine(r.trace.steps, "for (int i", code);
   const seq = st.map((s) => `${loc(s, "i")}:${loc(s, "a")}:${loc(s, "b")}`);
-  assert.deepEqual(seq.slice(0, 5), ["0:0:0", "0:1:0", "0:1:1", "1:1:1", "1:3:1"]);
+  // The arrival stop shows `i` before `int i = 0` ran: uninitialised stack memory, whatever the stack layout left there (0 on some toolchains, 32767 on
+  // ubuntu-latest once the environment grew). If it was 0, the init stop changed nothing and was dropped; otherwise the init stop is shown. Start at i == 0.
+  const from = seq.indexOf("0:0:0");
+  assert.ok(from === 0 || (from === 1 && !seq[0]!.startsWith("0:")), `only an uninitialised arrival stop may come first: ${seq.slice(0, 3)}`);
+  assert.deepEqual(seq.slice(from, from + 5), ["0:0:0", "0:1:0", "0:1:1", "1:1:1", "1:3:1"]);
   assert.ok(st.length > 6);
   assert.ok((r.trace.end?.subStep?.dropped ?? 0) > 0);
   assert.equal(r.trace.end?.subStep?.armedAtEnd, 0);
