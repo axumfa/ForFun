@@ -888,6 +888,19 @@ gdb.events.stop.connect(on_stop); gdb.events.exited.connect(on_exit)
 def exit_code():
     return exit_info[0]
 
+def crash_end(prev, n):
+    """A fatal signal stopped the program: record the state at the innermost user frame and end. Called after EVERY way the program can stop (step,
+    finish, an error while a signal is pending): the program is never resumed after it (resuming would deliver the signal and let it die unseen,
+    as an uncaught C++ exception did: SIGABRT inside libstdc++'s terminate handler, then `finish` resumed it)."""
+    if not (last_signal[0] and last_signal[0] != "SIGINT" and alive()): return False
+    sig = last_signal[0]; last_signal[0] = None
+    snap = snapshot(); f0 = snap["frames"][0] if snap["frames"] else None
+    if f0:
+        write({"kind": "step", "step": n, "fn": f0["fn"], "file": f0["file"], "line": f0["line"], "depth": user_depth(snap["frames"]),
+               "frames": snap["frames"], "events": diff(prev, snap)})
+    end("crashed", None, "program received signal " + sig, signal=sig, line=f0["line"] if f0 else None, **({"file": f0["file"]} if f0 else {}))
+    return True
+
 def main():
     gdb.execute("set pagination off"); gdb.execute("set confirm off"); gdb.execute("set print thread-events off")
     # Preload via exec-wrapper, not `set environment`: gdb starts the program through /bin/sh, and a shim loaded into that shell
@@ -897,7 +910,8 @@ def main():
     # argv and stdin of the program. The shell gdb starts it with parses the command line, so every word is quoted; a newline/CR/NUL would end the command and start another one: refused.
     args = json.loads(E.get("DSV_ARGS") or "[]")
     if any(re.search(r"[\n\r\0]", a) for a in args): return end("error", None, "an argument contains a control character (newline, carriage return or NUL)")
-    gdb.execute("run %s > %s < %s" % (" ".join(shlex.quote(a) for a in args), shlex.quote(E["DSV_PROG_OUT"]), shlex.quote(E.get("DSV_STDIN") or "/dev/null")), to_string=True)
+    err = " 2> %s" % shlex.quote(E["DSV_PROG_ERR"]) if E.get("DSV_PROG_ERR") else ""        # the program's stderr, apart from gdb's own messages
+    gdb.execute("run %s > %s%s < %s" % (" ".join(shlex.quote(a) for a in args), shlex.quote(E["DSV_PROG_OUT"]), err, shlex.quote(E.get("DSV_STDIN") or "/dev/null")), to_string=True)
     # C++ exceptions: gdb follows `step` through a throw only when it finds `_Unwind_DebugHook` in libgcc_s, which Ubuntu's stripped libgcc_s lacks (the
     # program then runs to its end from the throw, and the trace stops there). A breakpoint where a handler is entered makes the stop explicit: the main
     # loop's non-user branch `finish`es out of libstdc++ until it is back in traced user code (the handler: the trace continues there) or keeps
@@ -914,6 +928,7 @@ def main():
                 deadline[0] = time.time() + STALL_SECONDS
                 try: gdb.execute("finish", to_string=True)
                 finally: deadline[0] = None
+                if crash_end(prev, n): return
                 continue
             cur = snapshot(); fr = cur["frames"][0]
             if hit is not None:
@@ -942,14 +957,9 @@ def main():
             hit = take_hit()
             if stalled[0] and alive():
                 return end("stalled", None, "execution stayed on line %d for more than %.0fs (tight loop on a single line?)" % (sal.line, STALL_SECONDS), line=sal.line)
-            if last_signal[0] and last_signal[0] != "SIGINT" and alive():
-                sig = last_signal[0]; last_signal[0] = None
-                snap = snapshot(); f0 = snap["frames"][0] if snap["frames"] else None
-                if f0:
-                    write({"kind": "step", "step": n, "fn": f0["fn"], "file": f0["file"], "line": f0["line"], "depth": user_depth(snap["frames"]),
-                           "frames": snap["frames"], "events": diff(prev, snap)})
-                return end("crashed", None, "program received signal " + sig, signal=sig, line=f0["line"] if f0 else None)
+            if crash_end(prev, n): return
         except gdb.error as e:
+            if crash_end(prev, n): return
             if not alive(): return end("exited", exit_code())
             return end("error", None, str(e))
 

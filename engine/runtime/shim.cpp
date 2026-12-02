@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
 #include <unistd.h>
@@ -20,6 +21,7 @@ static pid_t root_pid = 0;
 static volatile int lock_;
 
 __attribute__((constructor(101))) static void dsv_init() {
+  setvbuf(stdout, nullptr, _IONBF, 0);   // the program's stdout goes to a file (fully buffered by default): unbuffered, what it printed before a crash is not lost
   const char* p = getenv("DSV_ALLOC_LOG");
   if (!p) { fd = -2; return; }
   fd = open(p, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
