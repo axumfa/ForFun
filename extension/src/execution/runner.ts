@@ -165,6 +165,39 @@ function requireTool(cmd: string, role: string, setting: string, pkgs: { apt: st
   if (err?.code === "ENOENT") throw new RunnerError(`${role} '${cmd}' was not found. Install it (Debian/Ubuntu/WSL: sudo apt install ${pkgs.apt}; Fedora: sudo dnf install ${pkgs.dnf}) or set "${setting}" to its full path.`);
 }
 
+/** One line of the setup report ("Data Structure Visualizer: Check Setup"). `ok` false = something a student must fix; `fix` says how. */
+export interface SetupItem { name: string; ok: boolean; detail: string; fix?: string; }
+const installHint = (apt: string, dnf: string) => `Install it: sudo apt install ${apt} (Debian/Ubuntu/WSL) or sudo dnf install ${dnf} (Fedora).`;
+function firstLine(cmd: string, args: string[]): { found: boolean; line: string } {
+  const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 15000 });
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return { found: false, line: "" };
+  return { found: true, line: ((r.stdout || r.stderr || "").split("\n").find((l) => l.trim()) ?? "").trim() };
+}
+
+/** What a student's machine has for dsv: platform (WSL detected), compilers, gdb, gdb's Python (sub-line stepping needs >= 3.10), the sandbox. Runs each tool once. */
+export function checkSetup(cfg: Pick<RunnerConfig, "compiler" | "cCompiler" | "gdb">): SetupItem[] {
+  const out: SetupItem[] = [];
+  let wsl = false;
+  try { wsl = /microsoft/i.test(fs.readFileSync("/proc/version", "utf8")); } catch { /* not Linux */ }
+  out.push(process.platform === "linux" ? { name: "Platform", ok: true, detail: wsl ? "Linux (WSL)" : "Linux" } : { name: "Platform", ok: false, detail: process.platform, fix: unsupportedPlatformMessage(process.platform) });
+  const tool = (name: string, cmd: string, setting: string, apt: string, dnf: string, note = "") => {
+    const v = firstLine(cmd, ["--version"]);
+    out.push(v.found ? { name, ok: true, detail: `${cmd}: ${v.line}` } : { name, ok: false, detail: `'${cmd}' not found${note}`, fix: `${installHint(apt, dnf)} Or set "${setting}" to its full path.` });
+    return v.found;
+  };
+  tool("C++ compiler", cfg.compiler, "dsv.compiler", "g++", "gcc-c++");
+  tool("C compiler", cfg.cCompiler ?? "gcc", "dsv.cCompiler", "gcc", "gcc", " (needed for .c files)");
+  if (tool("GDB", cfg.gdb, "dsv.gdb", "gdb", "gdb")) {
+    const py = firstLine(cfg.gdb, ["-q", "-batch", "-nx", "-ex", "python import sys; print('%d.%d.%d' % sys.version_info[:3])"]).line;
+    const m = /^(\d+)\.(\d+)\.\d+$/.exec(py);
+    if (!m) out.push({ name: "GDB Python", ok: false, detail: "gdb has no working Python support", fix: "Install your distribution's gdb package (it includes Python)." });
+    else out.push({ name: "GDB Python", ok: true, detail: py + (Number(m[1]) === 3 && Number(m[2]) < 10 ? " (sub-line stepping needs Python 3.10+: lines with several statements are shown as one step)" : "") });
+  } else out.push({ name: "GDB Python", ok: false, detail: "not checked: GDB was not found" });
+  out.push({ name: "Sandbox", ok: true, detail: BWRAP_OK ? "bubblewrap works: your program runs isolated (no network, read-only files)" : "bubblewrap is not available: your program runs with network isolation only",
+    ...(BWRAP_OK ? {} : { fix: "Optional: sudo apt install bubblewrap" }) });
+  return out;
+}
+
 const MAX_STDIN_BYTES = 1 << 20;
 const MAX_SHOWN_FILES = 50;
 
