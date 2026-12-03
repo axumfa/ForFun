@@ -10,6 +10,8 @@ The UI only draws relationships that were observed in memory; it never guesses o
 Linux, or Windows through VS Code's **WSL remote** (WSL 2): the extension runs where your code and compilers are, so on Windows open your folder in WSL (Remote - WSL) and install the extension *in WSL*. macOS is not supported.
 1. In Linux/WSL install the tools: `sudo apt install g++ gdb` (Debian/Ubuntu; Fedora: `sudo dnf install gcc-c++ gdb`). `gcc` is needed only for `.c` files.
 2. Install the extension: `code --install-extension dsv.vsix` (or Extensions view → "..." → Install from VSIX). If a tool is missing, Visualize Code tells you which one and how to install it.
+3. Run **Data Structure Visualizer: Check Setup** (Command Palette): it lists what was found (compilers, gdb and its Python, WSL, the sandbox) and how to install what is missing. **Data Structure Visualizer: Open an Example Program** opens one of seven small programs to try it on, and the *Get started* walkthrough (Help → Welcome) goes through all of this.
+
 (Tested on Linux only so far; the WSL path is not yet verified on a real Windows machine.)
 
 ## Use
