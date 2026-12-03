@@ -20,6 +20,16 @@
         "command": "dsv.visualize",
         "title": "Visualize Code",
         "category": "Data Structure Visualizer"
+      },
+      {
+        "command": "dsv.openExample",
+        "title": "Open an Example Program",
+        "category": "Data Structure Visualizer"
+      },
+      {
+        "command": "dsv.checkSetup",
+        "title": "Check Setup",
+        "category": "Data Structure Visualizer"
       }
     ],
     "menus": {
@@ -159,7 +169,57 @@
           "description": "Deepest call stack (calls of your own functions) before the trace stops with 'recursion too deep'. Catches infinite recursion early; raise it for intended deep recursion. 0 = no limit."
         }
       }
-    }
+    },
+    "walkthroughs": [
+      {
+        "id": "start",
+        "title": "Get started with Data Structure Visualizer",
+        "description": "Watch your own C and C++ data structures being built, step by step, from the program's real memory.",
+        "steps": [
+          {
+            "id": "setup",
+            "title": "Check your setup",
+            "description": "g++ and gdb (gcc for C), on Linux or in WSL.\n[Check Setup](command:dsv.checkSetup)",
+            "media": {
+              "markdown": "media/walkthrough/setup.md"
+            },
+            "completionEvents": [
+              "onCommand:dsv.checkSetup"
+            ]
+          },
+          {
+            "id": "example",
+            "title": "Open an example",
+            "description": "A linked list, a tree, a hash table, a heap, a graph...\n[Open an Example Program](command:dsv.openExample)",
+            "media": {
+              "markdown": "media/walkthrough/example.md"
+            },
+            "completionEvents": [
+              "onCommand:dsv.openExample"
+            ]
+          },
+          {
+            "id": "visualize",
+            "title": "Visualize code",
+            "description": "Right-click in a .c or .cpp file: Visualize Code.\n[Visualize the open file](command:dsv.visualize)",
+            "media": {
+              "markdown": "media/walkthrough/visualize.md"
+            },
+            "completionEvents": [
+              "onCommand:dsv.visualize"
+            ]
+          },
+          {
+            "id": "navigate",
+            "title": "Step through it",
+            "description": "Play, step, jump to heap changes, click nodes, fold or zoom big structures.",
+            "media": {
+              "markdown": "media/walkthrough/navigate.md"
+            }
+          }
+        ]
+      }
+    ]
   },
   "description": "Visualize your own C and C++ data-structure implementations step by step, from real execution.",
   "repository": {
