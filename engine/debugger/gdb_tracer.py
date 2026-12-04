@@ -614,6 +614,20 @@ def read_globals(sal, objs):
 
 def user_depth(frames): return sum(1 for f in frames if f["fn"] != GLOBALS)
 
+def stale_hidden(name, v):
+    """A compiler-made local (`__for_range`, `__for_begin`, ...: names starting with __) read before its initialisation holds whatever the stack had.
+    When what it refers to lies in a shared library's memory it is that leftover, never the program's data (a container or element the program
+    iterates lives on the stack, the heap or the program's own data): it is not shown. Ordinary names are never filtered."""
+    if not name.startswith("__"): return False
+    try:
+        t = v.type.strip_typedefs()
+        if t.code in (gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF): a = int(v.referenced_value().address)
+        elif t.code == gdb.TYPE_CODE_PTR: a = int(v)
+        elif t.code == gdb.TYPE_CODE_STRUCT and t.fields() and t.fields()[0].type.strip_typedefs().code == gdb.TYPE_CODE_PTR: a = int(v[t.fields()[0]])   # iterators
+        else: return False
+        return a != 0 and gdb.solib_name(a) is not None
+    except Exception: return False
+
 def snapshot():
     read_log(); invalidate(); load_mem(); objs = {}; frames = []; gsal = None
     _objs[0] = objs; del _stack[:]
@@ -626,7 +640,9 @@ def snapshot():
                 b = f.block()
                 while b and not b.is_global:
                     for s in b:
-                        if (s.is_variable or s.is_argument) and s.name not in loc: loc[s.name] = read_top(s.value(f), objs)
+                        if (s.is_variable or s.is_argument) and s.name not in loc:
+                            v = s.value(f)
+                            if not stale_hidden(s.name, v): loc[s.name] = read_top(v, objs)
                     if b.function: break
                     b = b.superblock
             except gdb.error: pass
