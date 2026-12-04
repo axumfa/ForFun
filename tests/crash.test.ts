@@ -160,3 +160,22 @@ test("recursion below the depth limit runs to the end", async () => {
   const r = await runTrace(src("depth_ok.cpp", "int sum(int n) {\n  return n == 0 ? 0 : n + sum(n - 1);\n}\nint main() {\n  return sum(30) - 465;\n}\n"), { ...cfg, maxDepth: 40 });
   assert.equal(r.trace.end?.reason, "exited"); assert.equal(r.trace.end?.exitCode, 0);
 });
+
+// --- compiler-made locals (`__for_range`, `__for_begin`, ...) read before their initialisation ---
+test("a hidden __ local that refers into a shared library's memory is stale stack data and is not shown; hidden locals into the heap, and ordinary names, are", async () => {
+  // The names start with __ like the compiler's own range-for variables; `stdout` points into libc's data, as a stale __for_range did on ubuntu-latest.
+  const { r, h } = await trace("hidden.cpp", `#include <cstdio>
+int main() {
+  FILE* __stale_ptr = stdout;
+  FILE& __stale_ref = *stdout;
+  int* __heap_ptr = new int(5);
+  FILE* visible = stdout;
+  int done = 1;
+  return done - 1 + (__stale_ptr == &__stale_ref ? 0 : 1) + (*__heap_ptr - 5) + (visible ? 0 : 1);
+}
+`);
+  assert.equal(r.trace.end?.reason, "exited"); assert.equal(r.trace.end?.exitCode, 0);
+  const st = h.stateAt(h.steps.findIndex((s) => s.line === 8)), locals = Object.keys(st.frames[0]!.locals);
+  assert.ok(!locals.includes("__stale_ptr") && !locals.includes("__stale_ref"), locals.join(","));
+  assert.ok(locals.includes("__heap_ptr") && locals.includes("visible") && locals.includes("done"), locals.join(","));
+});
