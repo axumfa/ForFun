@@ -109,6 +109,27 @@ def is_vector(t):
     n = t.name or str(t)
     return n.startswith("std::vector<") and not n.startswith("std::vector<bool")
 
+def read_vector_bool(v):
+    """`std::vector<bool>` packs its elements as bits into words (`_M_start`/`_M_finish` = word pointer + bit offset). Read as a vector of bools;
+    its struct is not walked, so the packed words never appear as an array of numbers."""
+    r = {"kind": "vector", "elemType": "bool", "capacity": 0, "elems": []}
+    a = addr_of(v)
+    if a: r["addr"] = a
+    try:
+        imp = v["_M_impl"]; st, fi = imp["_M_start"], imp["_M_finish"]
+        sp, so, fp, fo = int(st["_M_p"]), int(st["_M_offset"]), int(fi["_M_p"]), int(fi["_M_offset"])
+        wb = st["_M_p"].type.strip_typedefs().target().sizeof; bits = 8 * wb
+        if not sp: return r
+        n = (fp - sp) // wb * bits + fo - so
+        if n < 0 or n > (1 << 24) or classify(sp)[0] != "object": r["released"] = True; return r     # unconstructed or destroyed
+        r["capacity"] = (int(imp["_M_end_of_storage"]) - sp) // wb * bits
+        cnt = min(n, MAX_ELEMS)
+        mem = bytes(gdb.selected_inferior().read_memory(sp, (so + cnt + bits - 1) // bits * wb)) if cnt else b""
+        word = lambda k: int.from_bytes(mem[k * wb:(k + 1) * wb], sys.byteorder)
+        r["elems"] = [bool((word((so + i) // bits) >> ((so + i) % bits)) & 1) for i in range(cnt)]
+    except (gdb.error, gdb.MemoryError, ValueError): r["released"] = True
+    return r
+
 def addr_of(v):
     try: return hx(int(v.address))
     except Exception: return None
@@ -551,6 +572,7 @@ def read_val(v, objs, depth=0):
         if t.code == gdb.TYPE_CODE_STRUCT and ITER_RE.match(n): _ext[0] = True; return str(v)[:200]
         if t.code == gdb.TYPE_CODE_STRUCT and SP_RE.match(n): _ext[0] = True; register_inplace(v)
         if t.code == gdb.TYPE_CODE_STRUCT and depth < 6 and stl_kind(t): _ext[0] = True; return read_stl(v, t, stl_kind(t), objs, depth)
+        if t.code == gdb.TYPE_CODE_STRUCT and n.startswith("std::vector<bool") and depth < 6: _ext[0] = True; return read_vector_bool(v)
         if t.code == gdb.TYPE_CODE_STRUCT and is_vector(t) and depth < 6:
             _ext[0] = True
             st, fi = v["_M_impl"]["_M_start"], v["_M_impl"]["_M_finish"]
