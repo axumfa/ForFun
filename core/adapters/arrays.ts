@@ -2,7 +2,7 @@ import type { ArrayValue, Value } from "../events/types.ts";
 import type { RuntimeState } from "../snapshots/history.ts";
 import type { Scene, SNode } from "../models/scene.ts";
 import type { Claims, DataStructureAdapter } from "./types.ts";
-import { analyzeNodeTypes, charText, collectRoots, isArr, isCharArr, isPtr, isScalar, isStruct, normType, show, target } from "./analysis.ts";
+import { analyzeNodeTypes, charText, collectRoots, isArr, isCharArr, isPtr, isScalar, isStl, isStruct, normType, show, target } from "./analysis.ts";
 import { classify, edgeId, mkNode } from "./nodes.ts";
 import { layoutCircle, layoutTree } from "./layout.ts";
 import { fit, newScene } from "./scene-util.ts";
@@ -14,6 +14,13 @@ const clipTo = (t: string, n: number) => (t.length > n ? t.slice(0, n - 1) + "�
 export function cellText(e: Value | undefined): { label: string; sub?: string; tip?: string } {
   if (isPtr(e) && e.str !== undefined) return { label: clipTo(JSON.stringify(e.str), 9), tip: `${e.ptr} → ${JSON.stringify(e.str)}` };
   if (isPtr(e) && e.kind === "object") return { label: e.ptr.slice(-4), tip: `${e.ptr} → ${normType(e.to)}` };
+  if (isStl(e)) {        // a container inside a cell (hash buckets as std::list): its first entries, its size below, all entries on hover
+    const pair = (v: Value) => (isStruct(v) && "first" in v.fields && "second" in v.fields ? `${compact(v.fields.first)}=${compact(v.fields.second)}` : compact(v));
+    const one = (x: { key?: Value; value: Value }) => (x.key !== undefined ? `${compact(x.key)}=${compact(x.value)}` : pair(x.value));
+    const all = e.entries.map(one), size = e.size >= 0 ? e.size : e.entries.length;
+    return { label: size === 0 ? "∅" : clipTo(all.slice(0, 2).join(",") + (size > 2 ? ",…" : ""), 9), sub: `${e.container} (${size})`,
+      tip: size === 0 ? `empty ${e.container}` : `${e.container} (${size}): ${all.slice(0, 12).join(", ")}${size > 12 ? ", …" : ""}` };
+  }
   if (!isStruct(e)) return isScalar(e) || isPtr(e) || e === null || e === undefined ? { label: show(e) } : { label: clipTo(compact(e), 9), tip: compact(e) };
   const f = Object.entries(e.fields), pick = KEY_FIELDS.map((k) => f.find(([n]) => n === k)).find(Boolean) ?? f.find(([, v]) => isScalar(v)) ?? f[0];
   if (!pick) return { label: "{}" };
@@ -124,6 +131,17 @@ function arrayScene(state: RuntimeState, r: ArrayRef, claims: Claims): Scene | n
     const bad = used.findIndex((e, i) => i > 0 && typeof e === "number" && typeof used[Math.floor((i - 1) / 2)] === "number" && (used[Math.floor((i - 1) / 2)] as number) > e);
     const badMax = used.findIndex((e, i) => i > 0 && typeof e === "number" && (used[Math.floor((i - 1) / 2)] as number) < e);
     s.notes.push(bad < 0 ? "Min-heap property holds (parent ≤ child)." : badMax < 0 ? "Max-heap property holds (parent ≥ child)." : `Heap property is violated at index ${bad} (may be transient during sift-up/down).`);
+  }
+  // A circular-buffer queue (`front` + `count`): the elements are the cells front, front+1, ... (wrapping), count of them; the rest are leftovers.
+  const frontE = kind === "queue" ? sib.find(([k, v]) => /^(front|head)$/i.test(k) && num(v) !== null) : undefined;
+  const countE = kind === "queue" ? sib.find(([k, v]) => /^(count|size|n|len|length|cnt|num)$/i.test(k) && num(v) !== null) : undefined;
+  if (frontE && countE && r.elems.length > 0) {
+    const L = r.elems.length, f = frontE[1] as number, c = countE[1] as number;
+    if (f >= 0 && f < L && c >= 0 && c <= L) {
+      const used = new Set(Array.from({ length: c }, (_, k) => (f + k) % L));
+      row.forEach((n, i) => { if (!used.has(i)) n.status = "unused"; });
+      s.notes.push(`Elements are the ${c} cells from '${frontE[0]}' = ${f} on, wrapping around ('${countE[0]}' = ${c}); the other cells are leftovers.`);
+    }
   }
   s.nodes.push(...row);
   // markers: struct siblings first (observed members), then index-like int locals of the innermost frame
