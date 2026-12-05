@@ -1,13 +1,13 @@
 import type { RuntimeState } from "../snapshots/history.ts";
 import type { VisualizationState } from "../models/scene.ts";
 import type { Claims, DataStructureAdapter, InterpretOptions } from "./types.ts";
-import { arrayAdapter, graphArrayAdapter, hashAdapter } from "./arrays.ts";
+import { arrayAdapter, graphArrayAdapter, graphMapAdapter, hashAdapter } from "./arrays.ts";
 import { stlAdapter } from "./stl.ts";
 import { genericAdapter, listAdapter, nodeGraphAdapter, treeAdapter, trieAdapter } from "./nodes.ts";
 
 export type { DataStructureAdapter, Claims, InterpretOptions } from "./types.ts";
 /** Priority order matters: earlier adapters claim the objects they draw, later ones skip them. */
-export const DEFAULT_ADAPTERS: DataStructureAdapter[] = [stlAdapter, hashAdapter, graphArrayAdapter, trieAdapter, nodeGraphAdapter, treeAdapter, listAdapter, arrayAdapter, genericAdapter];
+export const DEFAULT_ADAPTERS: DataStructureAdapter[] = [stlAdapter, graphMapAdapter, hashAdapter, graphArrayAdapter, trieAdapter, nodeGraphAdapter, treeAdapter, listAdapter, arrayAdapter, genericAdapter];
 
 export function interpret(state: RuntimeState, adapters: DataStructureAdapter[] = DEFAULT_ADAPTERS, opts: InterpretOptions = {}): VisualizationState {
   const claims: Claims = { objects: new Set(), arrays: new Set() };

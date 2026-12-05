@@ -6,7 +6,7 @@ import { analyzeNodeTypes, charText, collectRoots, isArr, isCharArr, isPtr, isSc
 import { classify, edgeId, mkNode } from "./nodes.ts";
 import { layoutCircle, layoutTree } from "./layout.ts";
 import { fit, newScene } from "./scene-util.ts";
-import { compact } from "./stl.ts";
+import { collectStl, compact } from "./stl.ts";
 
 const KEY_FIELDS = ["key", "first", "val", "value", "data", "id", "to", "x", "k", "v", "name"];
 const clipTo = (t: string, n: number) => (t.length > n ? t.slice(0, n - 1) + "…" : t);
@@ -287,3 +287,52 @@ function gcands(state: RuntimeState, claims: Claims): { r: ArrayRef; kind: GKind
   }
   return out;
 }
+
+/** An adjacency map: std::map / unordered_map from a vertex (scalar or string) to a vector of vertices of the same kind. Drawn as a graph in
+ *  addition to the map's own scene. It counts as a graph when its name says so (g, graph, adj, edges, neigh...) or every neighbour is itself a key
+ *  (so a map of grades is not a graph). Vertices: the keys, then neighbours that are not keys, in first-seen order. */
+function adjacencyMaps(state: Pick<RuntimeState, "frames" | "objects">): { id: string; label: string; verts: Value[]; edges: [number, number][] }[] {
+  const out: { id: string; label: string; verts: Value[]; edges: [number, number][] }[] = [];
+  const vertexLike = (x: Value) => typeof x === "number" || typeof x === "string";
+  for (const r of collectStl(state)) {
+    const v = r.v;
+    if (!(v.container === "map" || v.container === "unordered_map") || !v.entries.length) continue;
+    const ok = v.entries.every((e) => e.key !== undefined && vertexLike(e.key) && isArr(e.value) && e.value.elems.every((x) => vertexLike(x) && typeof x === typeof e.key));
+    if (!ok || !v.entries.some((e) => (e.value as ArrayValue).elems.length > 0)) continue;
+    const keys = new Set(v.entries.map((e) => compact(e.key)));
+    const closed = v.entries.every((e) => (e.value as ArrayValue).elems.every((x) => keys.has(compact(x))));
+    const named = /^(g|G)$|graph|adj|edge|neigh|link/i.test(r.label.split(".").pop() ?? "");
+    if (!closed && !named) continue;
+    const idx = new Map<string, number>(), verts: Value[] = [];
+    const vid = (x: Value) => { const k = compact(x); if (!idx.has(k)) { idx.set(k, verts.length); verts.push(x); } return idx.get(k)!; };
+    for (const e of v.entries) vid(e.key!);
+    const edges: [number, number][] = [];
+    for (const e of v.entries) for (const x of (e.value as ArrayValue).elems) edges.push([vid(e.key!), vid(x)]);
+    out.push({ id: `mapgraph:${r.id}`, label: r.label, verts, edges });
+  }
+  return out;
+}
+
+export const graphMapAdapter: DataStructureAdapter = {
+  id: "graph-map",
+  canHandle: (state) => adjacencyMaps(state).length > 0,
+  interpret(state) {
+    const prev = state.prev ? new Map(adjacencyMaps(state.prev).map((g) => [g.id, new Set(g.edges.map(([a, b]) => `${compact(g.verts[a])}>${compact(g.verts[b])}`))])) : null;
+    return adjacencyMaps(state).map((g) => {
+      const key = (i: number) => compact(g.verts[i]);
+      const es = new Set(g.edges.map(([a, b]) => `${key(a)}>${key(b)}`));
+      const sym = [...es].every((e) => { const [a, b] = e.split(">"); return es.has(`${b}>${a}`); });
+      const s = newScene(g.id, "graph", `Graph (adjacency map) ${g.label}`, 0.85, `map from a vertex to a vector of vertices`);
+      layoutCircle(g.verts.length).forEach((p, i) => s.nodes.push({ id: `${s.id}.v:${key(i)}`, label: key(i), x: p.x - 20, y: p.y - 20, w: 40, h: 40, shape: "circle", status: "live", index: i }));
+      const seen = new Set<string>(), before = prev?.get(g.id);
+      for (const [a, b] of g.edges) {
+        const e = `${key(a)}>${key(b)}`;
+        if (seen.has(e) || (sym && seen.has(`${key(b)}>${key(a)}`))) continue;
+        seen.add(e);
+        s.edges.push({ id: `${s.id}.${e}`, from: `${s.id}.v:${key(a)}`, to: `${s.id}.v:${key(b)}`, kind: "edge", directed: !sym, changed: !!before && !before.has(e) });
+      }
+      s.notes.push(sym ? "All edges are symmetric: drawn as undirected." : "Edges are directed (key → each vertex in its vector).");
+      fit(s); return s;
+    });
+  },
+};

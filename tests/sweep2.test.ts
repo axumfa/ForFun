@@ -61,3 +61,31 @@ int main() {
   assert.deepEqual(es, ["0>1:4", "0>2:1", "1>3:1", "2>1:2"]);
   assert.ok(gr.edges.every((e) => e.directed));
 });
+
+test("an adjacency map (map<int, vector<int>>, unordered_map<string, vector<string>>) is also drawn as a graph; a map of other lists is not", async () => {
+  const sc = await scenesAtReturn("mapgraph.cpp", `#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+int main() {
+  std::map<int, std::vector<int>> adj;
+  adj[1].push_back(2); adj[1].push_back(3); adj[2].push_back(4); adj[3].push_back(4);
+  std::unordered_map<std::string, std::vector<std::string>> friends;
+  friends["ann"].push_back("bo"); friends["bo"].push_back("ann");
+  std::map<int, std::vector<int>> grades;
+  grades[1].push_back(90); grades[1].push_back(85);
+  return (int)adj.size() + (int)friends.size() + (int)grades.size() - 6;
+}
+`);
+  const edgesOf = (s: { edges: { from: string; to: string }[] }) => s.edges.map((e) => `${e.from.split(".v:")[1]}>${e.to.split(".v:")[1]}`).sort();
+  const g = sc.find((s) => s.kind === "graph" && s.title.includes("adj"))!;
+  assert.ok(g, sc.map((s) => s.title).join(" | "));
+  assert.match(g.title, /adjacency map/);
+  assert.deepEqual(g.nodes.map((n) => n.label), ["1", "2", "3", "4"], "keys, then neighbours that are not keys");
+  assert.deepEqual(edgesOf(g), ["1>2", "1>3", "2>4", "3>4"]); assert.ok(g.edges.every((e) => e.directed));
+  const f = sc.find((s) => s.kind === "graph" && s.title.includes("friends"))!;
+  assert.ok(f, "every neighbour is a key: a graph whatever the name");
+  assert.equal(f.edges.length, 1); assert.equal(f.edges[0]!.directed, false, "both directions: one undirected edge");
+  assert.ok(!sc.some((s) => s.kind === "graph" && s.title.includes("grades")), "90 and 85 are not keys and the name is not a graph's");
+  assert.ok(sc.some((s) => s.kind === "map" && s.title.includes("adj")), "the map itself is still shown");
+});
