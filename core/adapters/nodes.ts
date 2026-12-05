@@ -173,7 +173,11 @@ function trieScene(state: RuntimeState, t: NodeType, cls: NodeClass, claims: Cla
   addEdges(s, state, t, b);
   s.pointers = pointersTo(state, t.name, b.ids);
   if (endF) s.notes.push(`Double border = '${endF}' is true.`);
-  s.notes.push("Edge labels are child-array indices (symbols are not decoded).");
+  // Child index -> symbol: a 26-entry array is almost always indexed by `c - 'a'`; a 128/256-entry one by the character code.
+  const width = [...b.nodes.values()].map((o) => { const a = o.fields?.[cf]; return isArr(a) ? a.elems.length : 0; }).find((w) => w > 0) ?? 0;
+  const sym = (i: number) => (width === 26 ? String.fromCharCode(97 + i) : (width === 128 || width === 256) && i >= 33 && i < 127 ? String.fromCharCode(i) : String(i));
+  if (width === 26 || width === 128 || width === 256) for (const e of s.edges) if (e.label !== undefined && /^\d+$/.test(e.label)) e.label = sym(Number(e.label));
+  s.notes.push(width === 26 ? "Edge labels are letters: child index i is shown as 'a' + index (a 26-entry children array)." : width === 128 || width === 256 ? "Edge labels are characters: the child index is the character code." : "Edge labels are child-array indices.");
   fit(s); return [s];
 }
 

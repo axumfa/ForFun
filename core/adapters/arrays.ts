@@ -74,12 +74,17 @@ const num = (v: Value | undefined): number | null => (typeof v === "number" && N
 const textOf = (r: ArrayRef) => `${r.label} ${r.owner ?? ""}`;
 const prevOf = (state: RuntimeState, id: string): ArrayRef | undefined => (state.prev ? collectArrays(state.prev).find((r) => r.id === id) : undefined);
 
+const CHAR_T = /^(signed |unsigned )?char$/;
+const isCharType = (t: string) => CHAR_T.test(t.replace(/\bconst\b/g, "").trim());
+/** A char cell shows the character ('\\0' for NUL); a non-printable one its code. */
+const charLabel = (e: number) => (e === 0 ? "\\0" : e >= 32 && e < 127 ? String.fromCharCode(e) : String(e));
+
 function cells(s: Scene, r: ArrayRef, prev: ArrayRef | undefined, bound: number | null, y: number, idp = ""): SNode[] {
   return r.elems.map((e, i) => {
     const changed = !prev || JSON.stringify(prev.elems[i]) !== JSON.stringify(e);
     const n: SNode = { id: `${s.id}${idp}[${i}]`, ...cellText(e), x: 40 + i * 56, y, w: 56, h: 40, shape: "cell", status: bound !== null && i >= bound ? "unused" : prev && changed ? "changed" : "live", index: i } as SNode;
     if (isPtr(e) && e.kind === "object" && e.obj && !e.offset) { n.ref = e.obj; n.tip = `${e.ptr} → ${e.str !== undefined ? JSON.stringify(e.str) : normType(e.to)}`; }
-    if (typeof e === "number" && /^(signed |unsigned )?char$/.test(r.elemType.replace(/\bconst\b/g, "").trim())) n.label = e === 0 ? "\\0" : e >= 32 && e < 127 ? String.fromCharCode(e) : String(e);
+    if (typeof e === "number" && isCharType(r.elemType)) n.label = charLabel(e);
     return n;
   });
 }
@@ -100,7 +105,7 @@ function arrayScene(state: RuntimeState, r: ArrayRef, claims: Claims): Scene | n
   const prev = prevOf(state, r.id);
   const twoD = r.elems.length > 0 && r.elems.every(isArr);
   if (twoD) {
-    (r.elems as ArrayValue[]).forEach((row, ri) => row.elems.forEach((e, ci) => s.nodes.push({ id: `${s.id}[${ri}][${ci}]`, ...cellText(e), x: 40 + ci * 48, y: 40 + ri * 44, w: 48, h: 40, shape: "cell", status: "live", index: ci } as SNode)));
+    (r.elems as ArrayValue[]).forEach((row, ri) => row.elems.forEach((e, ci) => s.nodes.push({ id: `${s.id}[${ri}][${ci}]`, ...cellText(e), ...(typeof e === "number" && isCharType(row.elemType) ? { label: charLabel(e) } : {}), x: 40 + ci * 48, y: 40 + ri * 44, w: 48, h: 40, shape: "cell", status: "live", index: ci } as SNode)));
     s.title = `2D array ${r.label}`; fit(s); return s;
   }
   const base = kind === "heap" ? 0 : 50;
@@ -206,18 +211,19 @@ export const graphArrayAdapter: DataStructureAdapter = {
     for (const g of gcands(state, claims)) {
       const { r, kind } = g, n = r.elems.length;
       const named = /graph|adj|edge|neigh/i.test(textOf(r));
-      const edges = edgeSet(r, kind);
+      const weights = edgeWeights(r, kind), edges = new Set(weights.keys());
       const prevR = prevOf(state, r.id);
       const prevEdges = prevR ? edgeSet(prevR, kind) : null;
-      const sym = [...edges].every((e) => { const [a, b] = e.split(">").map(Number) as [number, number]; return edges.has(`${b}>${a}`); });
-      const s = newScene(r.id, "graph", `Graph (${kind === "list" ? "adjacency list" : "adjacency matrix"}) ${r.label}`, named ? 0.85 : 0.5,
-        named ? `'${r.label}' named like a graph` : `${kind === "list" ? "nested array whose values are all valid vertex indices" : "square 0/1 matrix"}`);
+      const sym = [...edges].every((e) => { const [a, b] = e.split(">").map(Number) as [number, number]; return edges.has(`${b}>${a}`) && weights.get(`${b}>${a}`) === weights.get(e); });
+      const s = newScene(r.id, "graph", `Graph (${kind === "list" ? "adjacency list" : kind === "wlist" ? "weighted adjacency list" : "adjacency matrix"}) ${r.label}`, named ? 0.85 : 0.5,
+        named ? `'${r.label}' named like a graph` : `${kind === "list" ? "nested array whose values are all valid vertex indices" : kind === "wlist" ? "nested array of (neighbour, weight) entries with valid vertex indices" : "square 0/1 matrix"}`);
       const pts = layoutCircle(n);
       pts.forEach((p, i) => s.nodes.push({ id: `${s.id}.v${i}`, label: String(i), x: p.x - 20, y: p.y - 20, w: 40, h: 40, shape: "circle", status: "live", index: i }));
       for (const e of edges) {
         const [a, b] = e.split(">").map(Number) as [number, number];
         if (sym && a > b) continue;
-        s.edges.push({ id: `${s.id}.${a}>${b}`, from: `${s.id}.v${a}`, to: `${s.id}.v${b}`, kind: "edge", directed: !sym, changed: !!prevEdges && !prevEdges.has(e) });
+        const w = weights.get(e);
+        s.edges.push({ id: `${s.id}.${a}>${b}`, from: `${s.id}.v${a}`, to: `${s.id}.v${b}`, kind: "edge", directed: !sym, changed: !!prevEdges && !prevEdges.has(e), ...(w !== undefined ? { label: String(w) } : {}) });
       }
       s.notes.push(sym ? "All edges are symmetric: drawn as undirected." : "Edges are directed.");
       claims.arrays.add(r.id); fit(s); out.push(s);
@@ -225,21 +231,36 @@ export const graphArrayAdapter: DataStructureAdapter = {
     return out;
   },
 };
-function edgeSet(r: ArrayRef, kind: "list" | "matrix"): Set<string> {
-  const e = new Set<string>();
+type GKind = "list" | "matrix" | "wlist";
+/** An entry of a weighted adjacency list: std::pair<int, W> (first = neighbour, second = weight) or a struct with a neighbour field and a weight field. */
+const NEIGH = /^(first|to|v|dest|dst|node|target|vertex)$/i, WEIGHT = /^(second|w|wt|weight|cost|dist|len|length)$/i;
+function wEntry(v: Value): { to: number; w: number } | null {
+  if (!isStruct(v)) return null;
+  const f = Object.entries(v.fields), to = f.find(([k, x]) => NEIGH.test(k) && typeof x === "number"), w = f.find(([k, x]) => WEIGHT.test(k) && typeof x === "number" && k !== to?.[0]);
+  return to && w ? { to: to[1] as number, w: w[1] as number } : null;
+}
+/** Edges as "u>v"; for a weighted list, also the weight of each (the last one when an edge repeats). */
+function edgeSet(r: ArrayRef, kind: GKind): Set<string> { return new Set(edgeWeights(r, kind).keys()); }
+function edgeWeights(r: ArrayRef, kind: GKind): Map<string, number | undefined> {
+  const e = new Map<string, number | undefined>();
   (r.elems as ArrayValue[]).forEach((row, u) => row.elems.forEach((v, j) => {
-    if (kind === "list" && typeof v === "number") e.add(`${u}>${v}`);
-    if (kind === "matrix" && v === 1) e.add(`${u}>${j}`);
+    if (kind === "list" && typeof v === "number") e.set(`${u}>${v}`, undefined);
+    if (kind === "matrix" && v === 1) e.set(`${u}>${j}`, undefined);
+    if (kind === "wlist") { const we = wEntry(v); if (we) e.set(`${u}>${we.to}`, we.w); }
   }));
   return e;
 }
-function gcands(state: RuntimeState, claims: Claims): { r: ArrayRef; kind: "list" | "matrix" }[] {
-  const out: { r: ArrayRef; kind: "list" | "matrix" }[] = [];
+function gcands(state: RuntimeState, claims: Claims): { r: ArrayRef; kind: GKind }[] {
+  const out: { r: ArrayRef; kind: GKind }[] = [];
   for (const r of collectArrays(state)) {
     if (claims.arrays.has(r.id) || r.released || r.elems.length < 2 || !r.elems.every(isArr)) continue;
     const rows = r.elems as ArrayValue[], n = rows.length;
     const ints = rows.every((row) => row.elems.every((v) => typeof v === "number"));
-    if (!ints) continue;
+    if (!ints) {      // a weighted adjacency list: every entry a (neighbour, weight) pair whose neighbour is a valid vertex index
+      const ok = rows.some((row) => row.elems.length > 0) && rows.every((row) => row.elems.every((v) => { const we = wEntry(v); return !!we && we.to >= 0 && we.to < n; }));
+      if (ok) out.push({ r, kind: "wlist" });
+      continue;
+    }
     const square01 = rows.every((row) => row.elems.length === n && row.elems.every((v) => v === 0 || v === 1));
     const validIds = rows.every((row) => row.elems.every((v) => (v as number) >= 0 && (v as number) < n));
     const listy = /list|neigh/i.test(textOf(r));          // `adj`/`graph` fit both designs: a square 0/1 table is a matrix unless the name says list
