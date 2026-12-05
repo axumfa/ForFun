@@ -50,10 +50,19 @@ export function collectArrays(src: Src): ArrayRef[] {
   // A heap array is named after the variable that owns it (outermost frame wins: `a`, `s.data`), else by type and address.
   const owner = new Map<string, string>();
   for (const r of collectRoots(src)) if (r.ptr.kind === "object" && r.ptr.obj && !r.ptr.offset) owner.set(r.ptr.obj, r.name.replace(/@\w+(?=\.|$)/, ""));
+  // The struct whose pointer member owns a heap array (`class MinHeap { int* arr; int size; }`): its other members bound the used cells (`size`) and
+  // its type names what the array is (a heap). Same order as `owner` (the outermost frame wins); then heap objects that hold such a pointer.
+  const holder = new Map<string, { type: string; fields: Record<string, Value> }>();
+  const hold = (v: Value | undefined, depth: number) => {
+    if (!isStruct(v) || depth > 3) return;
+    for (const fv of Object.values(v.fields)) { if (isPtr(fv) && fv.kind === "object" && fv.obj && !fv.offset) holder.set(fv.obj, { type: v.type, fields: v.fields }); else hold(fv, depth + 1); }
+  };
+  src.frames.forEach((f) => Object.values(f.locals).forEach((v) => hold(v, 0)));
+  for (const o of Object.values(src.objects)) if (o.state === "LIVE" && o.fields) for (const fv of Object.values(o.fields)) if (isPtr(fv) && fv.kind === "object" && fv.obj && !fv.offset && !holder.has(fv.obj)) holder.set(fv.obj, { type: o.type, fields: o.fields });
   for (const o of Object.values(src.objects)) {
     if (o.state !== "LIVE") continue;
     const t = o.type.replace(/\[\]$/, "");
-    if (o.elems) add(`arr:${o.addr}`, owner.has(o.addr) ? `${owner.get(o.addr)} → ${t}[${o.elems.length}]` : `${t}[${o.elems.length}] @${o.addr}`, { kind: "array", elemType: t, elems: o.elems }, undefined, {});
+    if (o.elems) add(`arr:${o.addr}`, owner.has(o.addr) ? `${owner.get(o.addr)} → ${t}[${o.elems.length}]` : `${t}[${o.elems.length}] @${o.addr}`, { kind: "array", elemType: t, elems: o.elems }, holder.get(o.addr)?.type, holder.get(o.addr)?.fields ?? {});
     for (const [k, v] of Object.entries(o.fields ?? {})) if (isArr(v)) add(v.addr ? `arr:${v.addr}` : `arr:${o.addr}.${k}`, `${t}@${o.addr}.${k}`, v, t, o.fields!, o.addr);
   }
   return [...refs.values()];
@@ -82,7 +91,9 @@ function arrayScene(state: RuntimeState, r: ArrayRef, claims: Claims): Scene | n
   const sib = Object.entries(r.siblings);
   const hasPos = sib.some(([k]) => POS.test(k));
   const boundE = sib.find(([k, v]) => BOUND.test(k) && num(v) !== null);
-  const bound = boundE && !hasPos ? (boundE[1] as number) : null;
+  // An array-based stack's `top` is either the index of the top element or the count; both agree that the cells ABOVE it are not elements.
+  const topE = kind === "stack" && !boundE ? sib.find(([k, v]) => /^top$/i.test(k) && num(v) !== null) : undefined;
+  const bound = boundE && !hasPos ? (boundE[1] as number) : topE ? Math.max(0, (topE[1] as number) + 1) : null;
   const s = newScene(r.id, kind, `${kind === "array" ? (r.kind === "vector" ? "Vector" : "Array") : kind[0]!.toUpperCase() + kind.slice(1)} ${r.label}`, kind === "array" ? 1 : 0.85,
     kind === "array" ? "contiguous storage" : `${kind} inferred from the name '${text.trim()}'`);
   if (r.released) { s.notes.push("Storage was released (container destroyed); contents are not read."); s.nodes = []; fit(s); return s; }
@@ -95,7 +106,7 @@ function arrayScene(state: RuntimeState, r: ArrayRef, claims: Claims): Scene | n
   const base = kind === "heap" ? 0 : 50;
   const row = cells(s, r, prev, bound, kind === "heap" ? 40 + 3 * 76 : base);
   if (kind === "heap") {
-    const n = r.elems.length;
+    const n = bound !== null ? Math.min(bound, r.elems.length) : r.elems.length;      // only the used cells are heap nodes
     const L = layoutTree(n ? ["0"] : [], (id) => { const i = Number(id); return [2 * i + 1 < n ? String(2 * i + 1) : null, 2 * i + 2 < n ? String(2 * i + 2) : null].filter((x) => x !== null) as string[]; }, 52, 64);
     const maxY = Math.max(0, ...[...L.pos.values()].map((p) => p.y));
     for (const [id, p] of L.pos) {
@@ -104,8 +115,9 @@ function arrayScene(state: RuntimeState, r: ArrayRef, claims: Claims): Scene | n
       for (const c of [2 * i + 1, 2 * i + 2]) if (c < n) s.edges.push({ id: `${s.id}.t${i}->${c}`, from: `${s.id}.t[${i}]`, to: `${s.id}.t[${c}]`, kind: "child", directed: false });
     }
     row.forEach((c) => { c.y = maxY + 80; });
-    const bad = r.elems.findIndex((e, i) => i > 0 && typeof e === "number" && typeof r.elems[Math.floor((i - 1) / 2)] === "number" && (r.elems[Math.floor((i - 1) / 2)] as number) > e);
-    const badMax = r.elems.findIndex((e, i) => i > 0 && typeof e === "number" && (r.elems[Math.floor((i - 1) / 2)] as number) < e);
+    const used = r.elems.slice(0, n);
+    const bad = used.findIndex((e, i) => i > 0 && typeof e === "number" && typeof used[Math.floor((i - 1) / 2)] === "number" && (used[Math.floor((i - 1) / 2)] as number) > e);
+    const badMax = used.findIndex((e, i) => i > 0 && typeof e === "number" && (used[Math.floor((i - 1) / 2)] as number) < e);
     s.notes.push(bad < 0 ? "Min-heap property holds (parent ≤ child)." : badMax < 0 ? "Max-heap property holds (parent ≥ child)." : `Heap property is violated at index ${bad} (may be transient during sift-up/down).`);
   }
   s.nodes.push(...row);
@@ -114,7 +126,7 @@ function arrayScene(state: RuntimeState, r: ArrayRef, claims: Claims): Scene | n
   for (const [k, v] of sib) if (POS.test(k)) mk(k, v);
   const top = state.frames[0];
   if (top) for (const [k, v] of Object.entries(top.locals)) if (IDX.test(k) && !(k in r.siblings)) mk(k, v);
-  if (bound !== null) s.notes.push(`Cells beyond '${boundE![0]}' = ${bound} are unused.`);
+  if (bound !== null) s.notes.push(topE ? `Cells above 'top' = ${topE[1] as number} are unused.` : `Cells beyond '${boundE![0]}' = ${bound} are unused.`);
   if (s.markers.length) s.notes.push("Markers are integer variables/members with index-like names used as positions (heuristic).");
   if (r.kind === "vector" && r.capacity !== undefined) s.notes.push(`size ${r.elems.length}, capacity ${r.capacity}`);
   void claims;
