@@ -4,6 +4,7 @@ export interface Cause { step: number; fn: string; file: FileKey; line: number; 
 export interface HeapObject {
   addr: string; type: string; state: "LIVE" | "FREED"; size: number;
   fields?: Record<string, Value>; elems?: Value[];      // last known contents (for FREED: values before the free)
+  chars?: string[];                                     // names of the char-typed fields (their numbers are characters)
   createdAt: Cause | null; modifiedAt: Cause | null; freedAt: Cause | null;
 }
 export interface RuntimeState {
@@ -23,7 +24,7 @@ function apply(heap: Heap, events: TraceEvent[], cause: Cause | null): void {
     switch (e.type) {
       case "object_created":
         heap[e.addr] = { addr: e.addr, type: e.obj_type, state: "LIVE", size: e.size, fields: e.fields ? clone(e.fields) : undefined,
-          elems: e.elems ? clone(e.elems) : undefined, createdAt: cause, modifiedAt: cause, freedAt: null };
+          elems: e.elems ? clone(e.elems) : undefined, ...(e.chars ? { chars: e.chars } : {}), createdAt: cause, modifiedAt: cause, freedAt: null };
         break;
       case "object_freed": { const o = heap[e.addr]; if (o) { o.state = "FREED"; o.freedAt = cause; o.modifiedAt = cause; } break; }
       case "field_changed": { const o = heap[e.addr]; if (o) { (o.fields ??= {})[e.field] = clone(e.new); o.modifiedAt = cause; } break; }

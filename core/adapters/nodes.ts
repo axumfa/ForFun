@@ -47,14 +47,29 @@ function collectNodes(state: RuntimeState, t: NodeType, claims: Claims): Built {
   return { nodes, ids: (a) => (nodes.has(a) ? a : null) };
 }
 
+/** A char field's value as a character ('\\0' for NUL, the code when not printable). */
+const chr = (v: unknown) => (typeof v !== "number" ? show(v as never) : v === 0 ? "\\0" : v >= 32 && v < 127 ? String.fromCharCode(v) : String(v));
+/** The label field, except that a zero label gives way to a meaningful sibling: an expression tree's operator node (val 0, op '*') shows '*',
+ *  a Huffman tree's internal node (ch '\\0', freq 5) shows 5. */
+function labelOf(t: NodeType, o: HeapObject): { field?: string; text: string } {
+  const lf = labelField(t), cs = new Set(o.chars ?? []), f = o.fields ?? {};
+  if (!lf) return { text: "•" };
+  const v = f[lf];
+  if (cs.has(lf)) {
+    if (v === 0) { const alt = t.scalarFields.find((k) => k !== lf && !cs.has(k)); if (alt) return { field: alt, text: show(f[alt]) }; }
+    return { field: lf, text: chr(v) };
+  }
+  if (v === 0) { const c = [...cs].find((k) => typeof f[k] === "number" && (f[k] as number) >= 33 && (f[k] as number) < 127); if (c) return { field: c, text: chr(f[c]) }; }
+  return { field: lf, text: show(v) };
+}
 export function mkNode(state: RuntimeState, t: NodeType, o: HeapObject, x: number, y: number, shape: "box" | "circle"): SNode {
-  const lf = labelField(t);
-  const extras = [...t.scalarFields, ...t.textFields].filter((f) => f !== lf).map((f) => `${f}=${show(o.fields?.[f])}`);
+  const L = labelOf(t, o), lf = L.field, cs = new Set(o.chars ?? []);
+  const extras = [...t.scalarFields, ...t.textFields].filter((f) => f !== lf).map((f) => `${f}=${cs.has(f) ? `'${chr(o.fields?.[f])}'` : show(o.fields?.[f])}`);
   const ch = objChanged(state, o);
   const colorField = t.scalarFields.find((f) => /colou?r|red|black/i.test(f));
   const cv = colorField ? String(o.fields?.[colorField]) : "";
   return {
-    id: o.addr, label: lf ? show(o.fields?.[lf]) : "•", sub: extras.join(" "), x, y, w: shape === "circle" ? 44 : 72, h: shape === "circle" ? 44 : 40,
+    id: o.addr, label: L.text, sub: extras.join(" "), x, y, w: shape === "circle" ? 44 : 72, h: shape === "circle" ? 44 : 40,
     shape, status: o.state === "FREED" ? "freed" : ch ?? "live", addr: o.addr,
     fill: /RED/i.test(cv) ? "red" : /BLACK/i.test(cv) ? "black" : undefined,
   };

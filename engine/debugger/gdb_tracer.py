@@ -218,6 +218,23 @@ def read_struct_fields(v, t, objs, depth):
             fields[f.name] = read_val(v[f.name], objs, depth + 1)
     return fields
 
+_chars = {}
+def char_fields(tt):
+    """Names of the char-typed scalar members of a struct type (base classes and anonymous members flattened, like read_struct_fields), cached
+    per type: their values are numbers in the trace, and the viewer shows them as characters. int8_t/uint8_t are small numbers, not characters."""
+    key = str(tt)
+    if key in _chars: return _chars[key]
+    out = []
+    try:
+        for f in tt.fields():
+            ft = f.type.strip_typedefs()
+            if f.is_base_class or (not f.name and ft.code in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION)): out += char_fields(ft); continue
+            if not f.name or getattr(f, "bitpos", None) is None: continue
+            if ft.code in (gdb.TYPE_CODE_INT, gdb.TYPE_CODE_CHAR) and ft.sizeof == 1 and "char" in str(ft) and "int8" not in str(f.type): out.append(f.name)
+    except Exception: pass
+    _chars[key] = out
+    return out
+
 def read_heap(base, ty, objs):
     """Read the heap allocation at base as struct (typed pointer) or array (scalar/pointer element type). Reuses the cached entry when its bytes are unchanged.
     Pointers to other objects are discovered (read later by `drain`), never followed here."""
@@ -238,7 +255,10 @@ def read_heap(base, ty, objs):
             if info["size"] >= tt.sizeof and tt.sizeof > 0 and info["size"] // tt.sizeof > 1:   # new T[n] of structs
                 n = min(info["size"] // tt.sizeof, MAX_ELEMS)
                 ent["type"] = tn + "[]"; ent["elems"] = [read_val((p + i).dereference(), objs, 1) for i in range(n)]
-            else: ent["fields"] = read_struct_fields(p.dereference(), tt, objs, 0)
+            else:
+                ent["fields"] = read_struct_fields(p.dereference(), tt, objs, 0)
+                cf = char_fields(tt)
+                if cf: ent["chars"] = cf
         else:
             sz = max(tt.sizeof, 1); n = min(info["size"] // sz, MAX_ELEMS)
             ent["type"] = tn + "[]"; ent["elems"] = [read_val((p + i).dereference(), objs, 1) for i in range(n)]
@@ -720,6 +740,7 @@ def diff(old, new):
         if o["state"] == "LIVE" and (p is None or p["state"] != "LIVE"):
             e = {"type": "object_created", "addr": a, "obj_type": o["type"], "size": o["size"]}
             if "fields" in o: e["fields"] = o["fields"]
+            if "chars" in o: e["chars"] = o["chars"]
             if "elems" in o: e["elems"] = o["elems"]
             ev.append(e)
         elif o["state"] == "FREED" and (p is None or p["state"] == "LIVE"):

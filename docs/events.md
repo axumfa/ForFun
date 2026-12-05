@@ -43,7 +43,7 @@ ever see full frames. `DSV_NO_DELTA=1` makes the tracer write full frames (used 
 - Enums are strings (`"RED"`), bools are booleans.
 
 ## Events
-`object_created {addr, obj_type, size, fields?|elems?}`, `object_freed {addr}`, `field_changed {addr, field, old, new}`,
+`object_created {addr, obj_type, size, fields?|elems?, chars?}` (`chars`, additive and optional: names of the struct's char-typed fields, whose numeric values the viewer shows as characters; `int8_t`/`uint8_t` excluded), `object_freed {addr}`, `field_changed {addr, field, old, new}`,
 `elem_changed {addr, index, old, new}`, `local_changed {var, old, new}` (an `StlValue` in `old`/`new` is slimmed to its summary: `entries: []`).
 Freed objects keep their last known contents in `History` (shown dashed, only while something still points at them).
 

@@ -68,7 +68,7 @@ export function expandFrames(wire: WireFrame[], prev: Frame[]): Frame[] {
 }
 
 export type TraceEvent =
-  | { type: "object_created"; addr: string; obj_type: string; size: number; fields?: Record<string, Value>; elems?: Value[] }
+  | { type: "object_created"; addr: string; obj_type: string; size: number; fields?: Record<string, Value>; elems?: Value[]; chars?: string[] }   // chars: char-typed fields (shown as characters; additive)
   | { type: "object_freed"; addr: string }
   | { type: "field_changed"; addr: string; field: string; old: Value | undefined; new: Value }
   | { type: "elem_changed"; addr: string; index: number; old: Value | undefined; new: Value }
