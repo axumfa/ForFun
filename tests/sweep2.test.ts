@@ -89,3 +89,23 @@ int main() {
   assert.ok(!sc.some((s) => s.kind === "graph" && s.title.includes("grades")), "90 and 85 are not keys and the name is not a graph's");
   assert.ok(sc.some((s) => s.kind === "map" && s.title.includes("adj")), "the map itself is still shown");
 });
+
+test("char fields of nodes are characters: an expression tree shows its operators, a Huffman tree its symbols (internal NUL nodes show the frequency)", async () => {
+  const sc = await scenesAtReturn("charfields.cpp", `#include <cstdint>
+struct Expr { char op; int val; Expr* left; Expr* right; };
+struct Huff { char ch; int freq; Huff* left; Huff* right; };
+struct Small { std::uint8_t h; Small* next; };
+int main() {
+  Expr* e = new Expr{'*', 0, new Expr{'+', 0, new Expr{0, 2, nullptr, nullptr}, new Expr{0, 3, nullptr, nullptr}}, new Expr{0, 4, nullptr, nullptr}};
+  Huff* h = new Huff{0, 5, new Huff{'a', 2, nullptr, nullptr}, new Huff{'b', 3, nullptr, nullptr}};
+  Small* s = new Small{65, nullptr};
+  return e->op + h->freq + s->h > 0 ? 0 : 1;
+}
+`);
+  const tree = (name: string) => sc.find((x) => x.kind === "binary-tree" && x.title.includes(name))!;
+  assert.deepEqual(tree("Expr").nodes.map((n) => n.label).sort(), ["*", "+", "2", "3", "4"]);
+  assert.deepEqual(tree("Huff").nodes.map((n) => n.label).sort(), ["5", "a", "b"]);
+  assert.ok(tree("Expr").nodes.some((n) => /op='\+'/.test(n.sub ?? "") || n.label === "+"));
+  const small = sc.flatMap((x) => x.nodes).find((n) => n.addr && /Small/.test(sc.find((x) => x.nodes.includes(n))!.title));
+  assert.equal(small?.label, "65", "a uint8_t is a number, not 'A'");
+});
