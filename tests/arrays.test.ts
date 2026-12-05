@@ -65,3 +65,44 @@ int main() {
   assert.equal(hp.nodes.filter((n) => n.shape === "circle").length, 5, "the tree has the 5 elements, not the unused cells");
   assert.ok(hp.notes.some((t) => /Min-heap property holds/.test(t)), hp.notes.join(" | "));
 });
+
+test("a circular-buffer queue (front + count): only the cells front..front+count-1 (wrapping) are elements; dequeued leftovers are unused", async () => {
+  const sc = await scenesAtReturn("circq.c", `#include <stdio.h>
+#define CAP 5
+typedef struct { int data[CAP]; int front, rear, count; } Queue;
+void enqueue(Queue* q, int x) { q->data[q->rear] = x; q->rear = (q->rear + 1) % CAP; q->count++; }
+int dequeue(Queue* q) { int x = q->data[q->front]; q->front = (q->front + 1) % CAP; q->count--; return x; }
+int main(void) {
+  Queue q = {{0}, 0, 0, 0};
+  for (int i = 1; i <= 4; i++) enqueue(&q, i);
+  int a = dequeue(&q), b = dequeue(&q);
+  enqueue(&q, 5); enqueue(&q, 6);
+  printf("%d %d %d\\n", a, b, q.count);
+  return 0;
+}
+`);
+  const qs = sc.find((s) => s.kind === "queue")!;
+  assert.ok(qs, sc.map((s) => s.kind).join(","));
+  assert.deepEqual(qs.nodes.map((n) => n.label), ["6", "2", "3", "4", "5"]);
+  assert.deepEqual(qs.nodes.map((n) => n.status === "unused"), [false, true, false, false, false], "front = 2, count = 4: cells 2,3,4,0 are the queue; 1 holds a dequeued 2");
+  assert.ok(qs.notes.some((t) => /front.*count/.test(t)), qs.notes.join(" | "));
+});
+
+test("containers inside cells (hash buckets as std::list<pair<string,int>>) show their first entries and size, all entries on hover", async () => {
+  const sc = await scenesAtReturn("buckets.cpp", `#include <list>
+#include <string>
+#include <utility>
+#include <vector>
+int main() {
+  std::vector<std::list<std::pair<std::string, int>>> buckets(3);
+  buckets[1].push_back({"ab", 1}); buckets[1].push_back({"ba", 2}); buckets[1].push_back({"cd", 3});
+  return (int)buckets.size() - 3;
+}
+`);
+  const v = sc.find((s) => s.title === "Vector buckets")!;
+  assert.ok(v, sc.map((s) => s.title).join(" | "));
+  const [b0, b1] = v.nodes;
+  assert.equal(b0!.label, "∅"); assert.equal(b0!.sub, "list (0)");
+  assert.equal(b1!.sub, "list (3)"); assert.match(b1!.label, /^\{?"ab"/);
+  assert.match(b1!.tip ?? "", /"ab".*1.*"ba".*2.*"cd".*3/);
+});
