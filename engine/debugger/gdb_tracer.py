@@ -555,6 +555,7 @@ def c_string(a, target):
         out.append(c)
     return out.decode("ascii") + "…" if len(out) == 40 else out.decode("ascii")
 
+STRING_RE = re.compile(r"^std::(__cxx11::)?basic_string<")
 def read_val(v, objs, depth=0):
     try:
         t = v.type.strip_typedefs()
@@ -599,7 +600,7 @@ def read_val(v, objs, depth=0):
                  "elems": [read_val((st + i).dereference(), objs, depth + 1) for i in range(cnt)]}
             if addr_of(v): r["addr"] = addr_of(v)
             return r
-        if "basic_string" in n:
+        if STRING_RE.match(n):                         # the type IS a std::string (not merely mentions one: std::pair<std::string, int> is a struct)
             _ext[0] = True
             return str(v)[:200]
         if t.code == gdb.TYPE_CODE_STRUCT and depth < 5:
