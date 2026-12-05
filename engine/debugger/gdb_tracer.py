@@ -96,7 +96,7 @@ def register_inplace(v):
         if info is None or info["state"] != "LIVE": return
         size = v["_M_ptr"].type.strip_typedefs().target().strip_typedefs().sizeof
         if size <= 0 or not (pi < p and p + size <= pi + info["size"]): return
-        allocs[p] = {"size": size, "state": "LIVE"}; children.setdefault(pi, []).append(p); _cache.clear()      # rare (make_shared): start over
+        allocs[p] = {"size": size, "state": "LIVE"}; children.setdefault(pi, []).append(p); _cache.clear(); _dirty_now[0] = True      # rare (make_shared): start over
     except Exception: pass
 
 def classify(addr):
@@ -149,20 +149,34 @@ _cache = {}          # base -> (type name, bytes, entry, discovered children, po
 _changed = []        # (start, end) of blocks whose allocation status changed since the last snapshot
 _mem = {}            # base -> bytes of each LIVE allocation (<= 1 MiB), read in a few contiguous spans per snapshot
 CACHE_MAX_BYTES = 1 << 20
+_roots = []          # this snapshot's top-level values' discovered objects, in reading order (one list per value)
+_dirty_now = [False] # the allocation table changed while values were read (make_shared registration)
+_dirty_obj = [False] # an object of this snapshot was not cacheable (depends on other memory / not in _mem)
+_prev = {"sig": None, "objs": None, "clean": False}
+_spans = {"layout": None, "bytes": []}       # span layout (recomputed when allocations change) and each span's last bytes
 CACHE = E.get("DSV_NO_CACHE") != "1"     # DSV_NO_CACHE=1: test hook, re-parse every object at every stop (the reference the cache must equal)
 
-def load_mem():
-    _mem.clear()
-    live = sorted((b, i["size"]) for b, i in allocs.items() if i["state"] == "LIVE" and 0 < i["size"] <= CACHE_MAX_BYTES)
-    spans = []
-    for b, sz in live:
-        if spans and b <= spans[-1][1] + 512 and b + sz - spans[-1][0] <= CACHE_MAX_BYTES: spans[-1][1] = max(spans[-1][1], b + sz); spans[-1][2].append((b, sz))
-        else: spans.append([b, b + sz, [(b, sz)]])
+def load_mem(layout_changed):
+    """Read the LIVE blocks (<= 1 MiB) in a few contiguous spans. The span layout is recomputed only when allocations changed; only spans whose
+    bytes changed are re-sliced into _mem. Returns True when no span's bytes changed since the last call (and the layout is the same)."""
+    if layout_changed or _spans["layout"] is None:
+        live = sorted((b, i["size"]) for b, i in allocs.items() if i["state"] == "LIVE" and 0 < i["size"] <= CACHE_MAX_BYTES)
+        spans = []
+        for b, sz in live:
+            if spans and b <= spans[-1][1] + 512 and b + sz - spans[-1][0] <= CACHE_MAX_BYTES: spans[-1][1] = max(spans[-1][1], b + sz); spans[-1][2].append((b, sz))
+            else: spans.append([b, b + sz, [(b, sz)]])
+        _spans["layout"], _spans["bytes"] = spans, [None] * len(spans); _mem.clear()
+    same = not layout_changed
     inf = gdb.selected_inferior()
-    for st, en, blocks in spans:
+    for k, (st, en, blocks) in enumerate(_spans["layout"]):
         try: m = bytes(inf.read_memory(st, en - st))
-        except Exception: continue                   # not cached this stop
-        for b, sz in blocks: _mem[b] = m[b - st:b - st + sz]
+        except Exception: m = None                    # not cached this stop
+        if m is not None and m == _spans["bytes"][k]: continue
+        same = False; _spans["bytes"][k] = m
+        for b, sz in blocks:
+            if m is None: _mem.pop(b, None)
+            else: _mem[b] = m[b - st:b - st + sz]
+    return same
 
 def invalidate():
     """Drop cached objects that lie in, or point into, a block whose allocation status changed (a pointer's kind object/freed/unresolved may differ now)."""
@@ -180,12 +194,13 @@ def drain(objs):
         read_heap(base, ty, objs)
 
 def read_top(v, objs):
-    """Read one top-level value (a local or a global), then every heap object reachable from it."""
+    """Read one top-level value (a local or a global); the heap objects it points at are collected in _roots and read by snapshot(), in the same
+    order as if each value's objects were read right after it (reading a value never depends on the objects read so far)."""
     saved, kids = _coll[0], []
     _coll[0] = kids
     try: r = read_val(v, objs)
     finally: _coll[0] = saved
-    _stack.extend(reversed(kids)); drain(objs)
+    _roots.append(kids)
     return r
 
 def read_struct_fields(v, t, objs, depth):
@@ -233,7 +248,7 @@ def read_heap(base, ty, objs):
         ext, ptrs = _ext[0], _ptrs[0]
         _coll[0], _ext[0], _ptrs[0] = saved
     if raw is not None and not ext: _cache[base] = (tn, raw, ent, kids, ptrs, ty)
-    else: _cache.pop(base, None)
+    else: _cache.pop(base, None); _dirty_obj[0] = True
     _stack.extend(reversed(kids))
 
 # --- STL containers (M8): map/set/list read by a validated node walk, everything else via libstdc++'s GDB pretty-printers --------
@@ -651,8 +666,8 @@ def stale_hidden(name, v):
     except Exception: return False
 
 def snapshot():
-    read_log(); invalidate(); load_mem(); objs = {}; frames = []; gsal = None
-    _objs[0] = objs; del _stack[:]
+    read_log(); alloc_changed = bool(_changed); invalidate(); mem_same = load_mem(alloc_changed); objs = {}; frames = []; gsal = None
+    _objs[0] = objs; del _stack[:]; del _roots[:]; _dirty_now[0] = False
     f = gdb.newest_frame()
     while f is not None:
         sal = f.find_sal(); fk = file_key(sal)
@@ -674,11 +689,20 @@ def snapshot():
     if gsal is not None:
         g = read_globals(gsal, objs)
         if g: frames.append({"fn": GLOBALS, "file": "main", "line": 0, "locals": g})
+    # The object table is a function of the heap's bytes, the allocation table, the learned types and the ordered roots: when none of them changed
+    # (a traversal loop moving a local pointer), the previous table is the answer, as the same dict. Uncacheable objects (their rendering reads other
+    # memory) rule this out, as does any allocation change, including one made while reading values (make_shared).
+    sig = tuple(tuple((b, tname(ty), g) for b, ty, g in kids) for kids in _roots)
+    if CACHE and mem_same and not alloc_changed and not _dirty_now[0] and _prev["clean"] and sig == _prev["sig"] and _prev["objs"] is not None:
+        return {"frames": frames, "objects": _prev["objs"]}
+    _dirty_obj[0] = False
+    for kids in _roots: _stack.extend(reversed(kids)); drain(objs)
     # Objects no longer reachable from any local stay visible (leaks, detached nodes): re-read by remembered type.
     for b, i in list(allocs.items()):
         if i["state"] == "LIVE" and hx(b) not in objs and b in known: _stack.append((b, known[b], False)); drain(objs)
     for b, i in allocs.items():
         if i["state"] == "FREED" and b in known: objs.setdefault(hx(b), {"type": tname(known[b]), "state": "FREED", "size": i["size"]})
+    _prev.update(sig=sig, objs=objs, clean=not _dirty_obj[0] and not _dirty_now[0])
     return {"frames": frames, "objects": objs}
 
 def slim(v):
@@ -689,7 +713,7 @@ def slim(v):
 
 def diff(old, new):
     ev = []
-    for a, o in new["objects"].items():
+    for a, o in (() if new["objects"] is old["objects"] else new["objects"].items()):     # the same table: no object changed
         p = old["objects"].get(a)
         if o is p: continue                          # the same cached entry as at the previous stop: nothing changed
         if o["state"] == "LIVE" and (p is None or p["state"] != "LIVE"):
@@ -979,7 +1003,7 @@ def main():
                 continue
             cur = snapshot(); fr = cur["frames"][0]
             if hit is not None:
-                if cur["frames"] == prev["frames"] and cur["objects"] == prev["objects"]: sub["dropped"] += 1; sub["dropped_by"][sal.line] = sub["dropped_by"].get(sal.line, 0) + 1       # nothing changed here: not a stop worth showing
+                if cur["frames"] == prev["frames"] and (cur["objects"] is prev["objects"] or cur["objects"] == prev["objects"]): sub["dropped"] += 1; sub["dropped_by"][sal.line] = sub["dropped_by"].get(sal.line, 0) + 1       # nothing changed here: not a stop worth showing
                 else:
                     hit["emitted"] += 1; subk = hit["emitted"]; sub["steps"] += 1
                     rec = {"kind": "step", "step": n, "sub": subk, "fn": fr["fn"], "file": fr["file"], "line": sal.line, "depth": user_depth(cur["frames"]),
