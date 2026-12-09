@@ -24,13 +24,24 @@ export const baseType = (o: HeapObject): string => normType(o.type.replace(/\[\]
 
 export interface NamedPtr { name: string; ptr: PointerValue; }
 
-/** Every pointer reachable by *name* from the stack: locals, struct-local members, array elements of locals. */
-export function collectRoots(state: Pick<RuntimeState, "frames">): NamedPtr[] {
+/** A heap struct that only holds pointers to other structures (`Queue { front, rear }`, `Graph { n, adj }`): no member points to its own type. */
+export function isHolder(o: HeapObject): boolean {
+  const own = baseType(o), f = Object.values(o.fields ?? {});
+  return !!o.fields && !o.elems && f.some(isPtr) && !f.some((v) => (isPtr(v) && normType(v.to) === own) || (isArr(v) && v.elems.some((e) => isPtr(e) && normType(e.to) === own)));
+}
+
+/** Every pointer reachable by *name* from the stack: locals, struct-local members, array elements of locals. Given the heap (`objects`), also
+ *  the members of a live holder struct a named pointer addresses, one level deep (`q->front`, `g->adj`). */
+export function collectRoots(state: Pick<RuntimeState, "frames">, objects?: Record<string, HeapObject>): NamedPtr[] {
   const out: NamedPtr[] = [];
   const nameCount = new Map<string, number>();
   state.frames.forEach((f) => Object.keys(f.locals).forEach((k) => nameCount.set(k, (nameCount.get(k) ?? 0) + 1)));
   const walk = (name: string, v: Value | undefined, depth: number) => {
-    if (isPtr(v)) out.push({ name, ptr: v });
+    if (isPtr(v)) {
+      out.push({ name, ptr: v });
+      const h = objects && v.kind === "object" && v.obj && !v.offset && !name.includes("->") ? objects[v.obj] : undefined;
+      if (h && h.state === "LIVE" && isHolder(h)) for (const [k, fv] of Object.entries(h.fields!)) if (isPtr(fv)) out.push({ name: `${name}->${k}`, ptr: fv });
+    }
     else if (isStruct(v) && depth < 4) for (const [k, fv] of Object.entries(v.fields)) walk(`${name}.${k}`, fv, depth + 1);
     else if (isArr(v) && depth < 3) v.elems.forEach((e, i) => walk(`${name}[${i}]`, e, depth + 1));
   };
