@@ -229,22 +229,69 @@ export const graphArrayAdapter: DataStructureAdapter = {
     for (const g of gcands(state, claims)) {
       const { r, kind } = g, n = r.elems.length;
       const named = /graph|adj|edge|neigh/i.test(textOf(r));
-      const weights = edgeWeights(r, kind), edges = new Set(weights.keys());
+      const weights = edgeWeights(r, kind);
       const prevR = prevOf(state, r.id);
       const prevEdges = prevR ? edgeSet(prevR, kind) : null;
-      const sym = [...edges].every((e) => { const [a, b] = e.split(">").map(Number) as [number, number]; return edges.has(`${b}>${a}`) && weights.get(`${b}>${a}`) === weights.get(e); });
       const s = newScene(r.id, "graph", `Graph (${kind === "list" ? "adjacency list" : kind === "wlist" ? "weighted adjacency list" : "adjacency matrix"}) ${r.label}`, named ? 0.85 : 0.5,
         named ? `'${r.label}' named like a graph` : `${kind === "list" ? "nested array whose values are all valid vertex indices" : kind === "wlist" ? "nested array of (neighbour, weight) entries with valid vertex indices" : "square 0/1 matrix"}`);
-      const pts = layoutCircle(n);
-      pts.forEach((p, i) => s.nodes.push({ id: `${s.id}.v${i}`, label: String(i), x: p.x - 20, y: p.y - 20, w: 40, h: 40, shape: "circle", status: "live", index: i }));
-      for (const e of edges) {
-        const [a, b] = e.split(">").map(Number) as [number, number];
-        if (sym && a > b) continue;
-        const w = weights.get(e);
-        s.edges.push({ id: `${s.id}.${a}>${b}`, from: `${s.id}.v${a}`, to: `${s.id}.v${b}`, kind: "edge", directed: !sym, changed: !!prevEdges && !prevEdges.has(e), ...(w !== undefined ? { label: String(w) } : {}) });
-      }
-      s.notes.push(sym ? "All edges are symmetric: drawn as undirected." : "Edges are directed.");
-      claims.arrays.add(r.id); fit(s); out.push(s);
+      drawGraph(s, n, weights, prevEdges);
+      claims.arrays.add(r.id); out.push(s);
+    }
+    return out;
+  },
+};
+/** Vertices 0..n-1 on a circle and the edges "u>v" (weight as label); undirected when every edge has its reverse with the same weight. */
+function drawGraph(s: Scene, n: number, weights: Map<string, number | undefined>, prevEdges: Set<string> | null): void {
+  const edges = new Set(weights.keys());
+  const sym = [...edges].every((e) => { const [a, b] = e.split(">").map(Number) as [number, number]; return edges.has(`${b}>${a}`) && weights.get(`${b}>${a}`) === weights.get(e); });
+  layoutCircle(n).forEach((p, i) => s.nodes.push({ id: `${s.id}.v${i}`, label: String(i), x: p.x - 20, y: p.y - 20, w: 40, h: 40, shape: "circle", status: "live", index: i }));
+  for (const e of edges) {
+    const [a, b] = e.split(">").map(Number) as [number, number];
+    if (sym && a > b) continue;
+    const w = weights.get(e);
+    s.edges.push({ id: `${s.id}.${a}>${b}`, from: `${s.id}.v${a}`, to: `${s.id}.v${b}`, kind: "edge", directed: !sym, changed: !!prevEdges && !prevEdges.has(e), ...(w !== undefined ? { label: String(w) } : {}) });
+  }
+  s.notes.push(sym ? "All edges are symmetric: drawn as undirected." : "Edges are directed.");
+  fit(s);
+}
+
+/** C-style adjacency list: an array of chain heads (`Edge* adj[N]`, `g->adj`) whose singly linked nodes carry a neighbour field (`to`, `dest`, `v`, ...)
+ *  holding a valid vertex index, plus optionally a weight field. Only when the array or the node type is named like a graph: a hash table's chains
+ *  can hold small numbers in a `v` field too. The chain nodes are claimed (not drawn again as lists). */
+function chainGraph(state: Src, r: ArrayRef, t: import("./analysis.ts").NodeType):
+    { neigh: string; weight?: string; weights: Map<string, number | undefined>; nodes: string[] } | null {
+  if (!/graph|adj|edge|neigh/i.test(textOf(r)) && !/edge|adj|neigh|arc/i.test(t.name)) return null;
+  const neigh = t.scalarFields.find((f) => NEIGH.test(f) && f !== "first");
+  if (!neigh) return null;
+  const weight = t.scalarFields.find((f) => f !== neigh && WEIGHT.test(f)), n = r.elems.length, nextF = t.selfFields[0]!;
+  const weights = new Map<string, number | undefined>(), nodes: string[] = [];
+  for (let u = 0; u < n; u++) {
+    const seen = new Set<string>();
+    for (let cur = target(state as RuntimeState, r.elems[u]); cur && cur.state === "LIVE" && !seen.has(cur.addr); cur = target(state as RuntimeState, cur.fields?.[nextF])) {
+      seen.add(cur.addr); nodes.push(cur.addr);
+      const v = cur.fields?.[neigh], w = weight ? cur.fields?.[weight] : undefined;
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v >= n) return null;
+      weights.set(`${u}>${v}`, typeof w === "number" ? w : undefined);
+    }
+  }
+  return nodes.length ? { neigh, weight, weights, nodes } : null;
+}
+export const chainGraphAdapter: DataStructureAdapter = {
+  id: "graph-chains",
+  canHandle: (state, claims) => candidates(state, claims).some(({ r, nodeType }) => chainGraph(state, r, nodeType)),
+  interpret(state, claims) {
+    const out: Scene[] = [];
+    for (const { r, nodeType: t } of candidates(state, claims)) {
+      const g = chainGraph(state, r, t);
+      if (!g) continue;
+      const pr = prevOf(state, r.id), pt = state.prev ? analyzeNodeTypes(state.prev as RuntimeState).get(t.name) : undefined;
+      const prev = pr && pt && state.prev ? chainGraph(state.prev, pr, pt) : null;
+      const s = newScene(r.id, "graph", `Graph (${g.weight ? "weighted " : ""}adjacency list) ${r.label}`, 0.85,
+        `array of ${t.name}* chains; each ${t.name}'s '${g.neigh}' is a valid vertex index${g.weight ? `, '${g.weight}' its weight` : ""}`);
+      drawGraph(s, r.elems.length, g.weights, state.prev ? new Set(prev?.weights.keys() ?? []) : null);
+      s.notes.push(`Vertex u's edges are the ${t.name} chain in ${r.label.split(" → ")[0]}[u].`);
+      claims.arrays.add(r.id); for (const a of g.nodes) claims.objects.add(a);
+      out.push(s);
     }
     return out;
   },

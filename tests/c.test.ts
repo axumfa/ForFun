@@ -183,3 +183,42 @@ test("C queue whose front/rear live in a heap struct: the list is a queue with p
   assert.equal(sc.nodes.find((n) => n.id === ptrTarget(sc, "q->rear"))?.label, "40");
   assert.deepEqual(scenes.filter((s) => s.kind === "generic").map((s) => s.title), []);
 });
+
+const graphEdges = (sc: { edges: { from: string; to: string; label?: string }[] }) =>
+  sc.edges.map((e) => `${e.from.split(".v").pop()}>${e.to.split(".v").pop()}${e.label ? ":" + e.label : ""}`).sort();
+
+test("C adjacency list (array of edge chains, Edge { to, next }): drawn as a directed graph whose edges equal the printed ones, not as a hash table", async () => {
+  const l = await load("c/adjlist.c");
+  const { scenes } = scenesAt(l, stepAt(l, "printf(\"\\n\");"));
+  assert.equal(scenes.filter((s) => s.kind === "hash-table").length, 0, scenes.map((s) => `${s.kind}:${s.title}`).join(" | "));
+  const g = scenes.find((s) => s.kind === "graph")!;
+  assert.ok(g);
+  assert.equal(g.nodes.length, 5);
+  assert.deepEqual(graphEdges(g), printed(l.output).sort());                          // 0>1 0>2 1>3 2>4 3>4
+  assert.ok(g.edges.every((e) => e.directed));
+  assert.deepEqual(scenes.filter((s) => s.kind === "generic" || s.kind === "singly-linked-list").map((s) => s.title), []);
+});
+
+test("C weighted undirected adjacency list (struct with dest + weight): weights are edge labels; a real hash table with a 'v' field stays a hash table", async () => {
+  const f = src("wgraph.c", `#include <stdlib.h>
+typedef struct AdjNode { int dest, weight; struct AdjNode *next; } AdjNode;
+AdjNode *adj[4];
+void add1(int u, int v, int w) { AdjNode *a = malloc(sizeof *a); a->dest = v; a->weight = w; a->next = adj[u]; adj[u] = a; }
+void add(int u, int v, int w) { add1(u, v, w); add1(v, u, w); }
+typedef struct Slot { int k, v; struct Slot *next; } Slot;
+Slot *buckets[3];
+int main(void) {
+  add(0, 1, 5); add(1, 2, 7); add(2, 3, 1);
+  for (int i = 0; i < 6; i++) { Slot *s = malloc(sizeof *s); s->k = i * 10; s->v = i % 3; s->next = buckets[i % 3]; buckets[i % 3] = s; }
+  return 0;
+}
+`);
+  const r = await runTrace(f, { ...cfg, cCompiler: "gcc" });
+  const h = new History(r.trace);
+  const scenes = (await import("../core/adapters/index.ts")).interpret(h.stateAt(h.length - 2)).scenes;
+  const g = scenes.find((s) => s.kind === "graph")!;
+  assert.ok(g, scenes.map((s) => `${s.kind}:${s.title}`).join(" | "));
+  assert.deepEqual(graphEdges(g), ["0>1:5", "1>2:7", "2>3:1"]);
+  assert.ok(g.edges.every((e) => !e.directed));
+  assert.ok(scenes.some((s) => s.kind === "hash-table" && s.title.includes("buckets")));
+});
