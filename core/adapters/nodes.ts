@@ -2,7 +2,7 @@ import type { Value } from "../events/types.ts";
 import type { HeapObject, RuntimeState } from "../snapshots/history.ts";
 import type { EdgeKind, Scene, SNode } from "../models/scene.ts";
 import type { Claims, DataStructureAdapter } from "./types.ts";
-import { analyzeNodeTypes, baseType, collectRoots, isArr, isPtr, isScalar, labelField, normType, objChanged, show, target, type NodeType } from "./analysis.ts";
+import { analyzeNodeTypes, baseType, collectRoots, isArr, isHolder, isPtr, isScalar, labelField, normType, objChanged, show, target, type NodeType } from "./analysis.ts";
 import { layoutCircle, layoutTree } from "./layout.ts";
 import { fit, newScene, pointersTo } from "./scene-util.ts";
 
@@ -42,7 +42,7 @@ function collectNodes(state: RuntimeState, t: NodeType, claims: Claims): Built {
   const nodes = new Map<string, HeapObject>();
   for (const o of t.objs) if (o.state === "LIVE" && !claims.objects.has(o.addr)) nodes.set(o.addr, o);
   const ghost = (v: Value | undefined) => { const g = target(state, v); if (g && g.state === "FREED" && baseType(g) === t.name && !claims.objects.has(g.addr)) nodes.set(g.addr, g); };
-  for (const r of collectRoots(state)) ghost(r.ptr);
+  for (const r of collectRoots(state, state.objects)) ghost(r.ptr);
   for (const o of [...nodes.values()]) for (const v of Object.values(o.fields ?? {})) { ghost(v); if (isArr(v)) v.elems.forEach(ghost); }
   return { nodes, ids: (a) => (nodes.has(a) ? a : null) };
 }
@@ -107,9 +107,9 @@ function listScene(state: RuntimeState, t: NodeType, cls: NodeClass, claims: Cla
   if (!b.nodes.size && !pointersTo(state, t.name, () => null).length) return [];
   const doubly = cls.kind === "doubly";
   const nextF = t.selfFields.find((f) => NEXT.test(f)) ?? t.selfFields[0]!;
-  const roots = collectRoots(state).map((r) => r.name);
-  const stack = /stack/i.test(t.name) || roots.some((n) => /(^|\.)top$/i.test(n));
-  const queue = /queue/i.test(t.name) || roots.some((n) => /(^|\.)(front|rear)$/i.test(n));
+  const roots = collectRoots(state, state.objects).map((r) => r.name);
+  const stack = /stack/i.test(t.name) || roots.some((n) => /(^|\.|->)top$/i.test(n));
+  const queue = /queue/i.test(t.name) || roots.some((n) => /(^|\.|->)(front|rear)$/i.test(n));
   const kind = stack ? "stack" : queue ? "queue" : doubly ? "doubly-linked-list" : "singly-linked-list";
   const s = newScene(`list:${t.name}`, kind, `${stack ? "Stack" : queue ? "Queue" : doubly ? "Doubly" : "Singly"} linked list of ${t.name}`, cls.confidence, cls.reason);
   const inc = incoming(b, [nextF], state);
@@ -208,8 +208,22 @@ function nodeGraphScene(state: RuntimeState, t: NodeType, cls: NodeClass, claims
   fit(s); return [s];
 }
 
+/** A holder (`Queue { front, rear }`) whose pointers all lead into structures other scenes drew, or nowhere: those scenes already show its members
+ *  as named pointers (`q->front`), so a box of its own would only repeat them. */
+function shownElsewhere(state: RuntimeState, o: HeapObject, claims: Claims): boolean {
+  if (!isHolder(o)) return false;
+  let into = 0;
+  for (const v of Object.values(o.fields!)) {
+    if (!isPtr(v) || v.kind === "null") continue;
+    if (!v.obj || !(claims.objects.has(v.obj) || claims.arrays.has(`arr:${v.obj}`))) return false;
+    into++;
+  }
+  return into > 0;
+}
+
 function genericScene(state: RuntimeState, t: NodeType, cls: NodeClass, claims: Claims): Scene[] {
   const b = collectNodes(state, t, claims);
+  for (const o of [...b.nodes.values()]) if (shownElsewhere(state, o, claims)) b.nodes.delete(o.addr);
   if (!b.nodes.size) return [];
   const order = [...b.nodes.values()].sort(byAge);
   const s = newScene(`generic:${t.name}`, "generic", `Pointer graph of ${t.name}`, cls.confidence, cls.reason);

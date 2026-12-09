@@ -173,3 +173,13 @@ test("char[] buffers are drawn as characters, and `const char*` values are decod
   const frame = h.stateAt(i).frames[0]!.locals.p as { str?: string };
   assert.equal(frame.str, "hey");
 });
+
+test("C queue whose front/rear live in a heap struct: the list is a queue with pointers q->front / q->rear; no extra scene for the holder", async () => {
+  const l = await load("c/queue_list.c");
+  const { scenes } = scenesAt(l, stepAt(l, "printf(\"\\n\");"));
+  const sc = scenes.find((s) => s.kind === "queue")!;
+  assert.ok(sc, scenes.map((s) => `${s.kind}:${s.title}`).join(" | "));
+  assert.deepEqual(chain(sc, ptrTarget(sc, "q->front")), printed(l.output));         // 20 30 40
+  assert.equal(sc.nodes.find((n) => n.id === ptrTarget(sc, "q->rear"))?.label, "40");
+  assert.deepEqual(scenes.filter((s) => s.kind === "generic").map((s) => s.title), []);
+});

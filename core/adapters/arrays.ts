@@ -56,7 +56,7 @@ export function collectArrays(src: Src): ArrayRef[] {
   });
   // A heap array is named after the variable that owns it (outermost frame wins: `a`, `s.data`), else by type and address.
   const owner = new Map<string, string>();
-  for (const r of collectRoots(src)) if (r.ptr.kind === "object" && r.ptr.obj && !r.ptr.offset) owner.set(r.ptr.obj, r.name.replace(/@\w+(?=\.|$)/, ""));
+  for (const r of collectRoots(src, src.objects)) if (r.ptr.kind === "object" && r.ptr.obj && !r.ptr.offset) owner.set(r.ptr.obj, r.name.replace(/@\w+(?=\.|$)/, ""));
   // The struct whose pointer member owns a heap array (`class MinHeap { int* arr; int size; }`): its other members bound the used cells (`size`) and
   // its type names what the array is (a heap). Same order as `owner` (the outermost frame wins); then heap objects that hold such a pointer.
   const holder = new Map<string, { type: string; fields: Record<string, Value> }>();
