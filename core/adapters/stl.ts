@@ -4,7 +4,7 @@ import type { Scene, SNode } from "../models/scene.ts";
 import type { DataStructureAdapter } from "./types.ts";
 import { edgeId } from "./nodes.ts";
 import { layoutTree } from "./layout.ts";
-import { isArr, isPtr, isScalar, isStl, isStruct } from "./analysis.ts";
+import { charText, isArr, isCharArr, isPtr, isScalar, isStl, isStruct } from "./analysis.ts";
 import { fit, newScene } from "./scene-util.ts";
 
 /** Compact one-line text for any observed value (elements of STL containers can be structs, strings, nested containers). */
@@ -14,6 +14,7 @@ export function compact(v: Value | undefined, depth = 0): string {
   if (isScalar(v)) return String(v);
   if (isPtr(v)) return v.kind === "null" ? "∅" : v.str !== undefined ? JSON.stringify(v.str) : v.ptr;
   if (depth > 1) return "…";
+  if (isCharArr(v)) { const t = charText(v); if (t !== null) return JSON.stringify(t); }
   if (isArr(v)) return `[${v.elems.slice(0, 4).map((e) => compact(e, depth + 1)).join(",")}${v.elems.length > 4 ? ",…" : ""}]`;
   if (isStl(v)) return `${v.container}(${v.size})`;
   if (isStruct(v)) return `{${Object.values(v.fields).slice(0, 3).map((e) => compact(e, depth + 1)).join(",")}}`;

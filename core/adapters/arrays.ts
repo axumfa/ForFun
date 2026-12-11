@@ -8,6 +8,7 @@ import { layoutCircle, layoutTree } from "./layout.ts";
 import { fit, newScene } from "./scene-util.ts";
 import { collectStl, compact } from "./stl.ts";
 
+const NAME_FIELD = /^(name|title|word|label)$/i;
 const KEY_FIELDS = ["key", "first", "val", "value", "data", "id", "to", "x", "k", "v", "name"];
 const clipTo = (t: string, n: number) => (t.length > n ? t.slice(0, n - 1) + "…" : t);
 /** Text of one array element. Scalars and pointers as before; a struct/pair shows its key-like field as the label and the other scalar fields below; nested containers are summarised. `tip` has everything. */
@@ -22,7 +23,10 @@ export function cellText(e: Value | undefined): { label: string; sub?: string; t
       tip: size === 0 ? `empty ${e.container}` : `${e.container} (${size}): ${all.slice(0, 12).join(", ")}${size > 12 ? ", …" : ""}` };
   }
   if (!isStruct(e)) return isScalar(e) || isPtr(e) || e === null || e === undefined ? { label: show(e) } : { label: clipTo(compact(e), 9), tip: compact(e) };
-  const f = Object.entries(e.fields), pick = KEY_FIELDS.map((k) => f.find(([n]) => n === k)).find(Boolean) ?? f.find(([, v]) => isScalar(v)) ?? f[0];
+  const f = Object.entries(e.fields);
+  // A record with a name (`struct Student { char name[20]; int id; }`) is known by its name; otherwise the key-like field labels it.
+  const named = f.find(([n, v]) => NAME_FIELD.test(n) && ((isCharArr(v) && !!charText(v)) || (isPtr(v) && !!v.str)));
+  const pick = named ?? KEY_FIELDS.map((k) => f.find(([n]) => n === k)).find(Boolean) ?? f.find(([, v]) => isScalar(v)) ?? f[0];
   if (!pick) return { label: "{}" };
   const rest = f.filter((x) => x !== pick).map(([, v]) => compact(v)).join(",");
   return { label: clipTo(compact(pick[1]), 7), sub: rest ? clipTo(rest, 9) : undefined, tip: f.map(([k, v]) => `${k}=${compact(v)}`).join(", ") };

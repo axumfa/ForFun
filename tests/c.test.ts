@@ -222,3 +222,13 @@ int main(void) {
   assert.ok(g.edges.every((e) => !e.directed));
   assert.ok(scenes.some((s) => s.kind === "hash-table" && s.title.includes("buckets")));
 });
+
+test("C array of records: each cell is labelled by its name field (text, not char codes), the other fields below", async () => {
+  const l = await load("c/students.c");
+  const { scenes } = scenesAt(l, stepAt(l, "printf(\"\\n\");"));
+  const arr = scenes.find((s) => s.kind === "array" && s.title.endsWith(" s"))!;
+  assert.ok(arr, scenes.map((s) => s.title).join(" | "));
+  assert.deepEqual(arr.nodes.map((n) => n.label), printed(l.output).map((x) => JSON.stringify(x)));   // "Dee" "Cid" "Bob" "Ann"
+  assert.match(arr.nodes[0]!.sub ?? "", /^103,3\.7/);
+  assert.ok(!arr.nodes.some((n) => /\[\d+,/.test(`${n.label} ${n.sub} ${n.tip}`)), "no char codes");
+});
