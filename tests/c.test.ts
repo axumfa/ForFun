@@ -232,3 +232,23 @@ test("C array of records: each cell is labelled by its name field (text, not cha
   assert.match(arr.nodes[0]!.sub ?? "", /^103,3\.7/);
   assert.ok(!arr.nodes.some((n) => /\[\d+,/.test(`${n.label} ${n.sub} ${n.tip}`)), "no char codes");
 });
+
+const forestEdges = (sc: { edges: { from: string; to: string }[] }) => sc.edges.map((e) => `${e.from.split(".v").pop()}>${e.to.split(".v").pop()}`).sort();
+
+test("C union-find: parent[] is also drawn as a forest whose edges are i -> parent[i]; the array scene stays; rank[] is not a forest", async () => {
+  const l = await load("c/union_find.c");
+  const { scenes } = scenesAt(l, stepAt(l, "printf(\"\\n\");"));
+  const par = printed(l.output).map(Number);                                    // 0 0 0 2 4 5 5 7
+  const f = scenes.find((s) => s.title.startsWith("Union-find forest"))!;
+  assert.ok(f, scenes.map((s) => s.title).join(" | "));
+  assert.equal(f.nodes.length, 8);
+  assert.deepEqual(forestEdges(f), par.map((p, i) => `${i}>${p}`).filter((_, i) => par[i] !== i).sort());
+  assert.ok(f.edges.every((e) => e.directed));
+  const roots = par.filter((p, i) => p === i).length;                          // 0, 4, 5, 7
+  assert.match(f.title, new RegExp(`${roots} sets`));
+  assert.ok(scenes.some((s) => s.kind === "array" && s.title.endsWith(" parent")));
+  assert.equal(scenes.filter((s) => s.title.startsWith("Union-find forest")).length, 1);
+  // before initialisation (all zero: 0 is its own root, everyone else points at 0) it is still a valid forest; garbage that is not a forest is never drawn
+  const first = scenesAt(l, stepAt(l, "unite(0, 1);")).scenes.find((s) => s.title.startsWith("Union-find forest"))!;
+  assert.equal(first.edges.length, 0);                                           // after the init loop: 8 singletons
+});

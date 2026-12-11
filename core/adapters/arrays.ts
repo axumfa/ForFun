@@ -387,3 +387,45 @@ export const graphMapAdapter: DataStructureAdapter = {
     });
   },
 };
+
+/** Union-find (disjoint sets): an int array named like a parent array (`parent`, `par`, `fa`, `root`, `leader`, or any int array of a struct named
+ *  like a DSU) whose values are valid indices and form a forest (following parents from any i reaches a root r with parent[r] == r, no cycle).
+ *  Drawn as an extra scene after the array's own (it does not claim the array): edges i -> parent[i], roots on top. */
+const PARENT = /^(parent|parents|par|pa|fa|father|root|roots|leader|link|up|uf|dsu)$/i, DSU_T = /dsu|union|disjoint|\buf\b|unionfind/i;
+function forestOf(r: ArrayRef): number[] | null {
+  const name = r.label.split(" → ")[0]!.split(/\.|->/).pop()!.replace(/@\w+$/, "");
+  if (r.kind !== "array" && r.kind !== "vector") return null;
+  if (!PARENT.test(name) && !(r.owner && DSU_T.test(r.owner) && /par|fa|root|lead|link|up/i.test(name))) return null;
+  const p = r.elems, n = p.length;
+  if (n < 2 || !p.every((v) => typeof v === "number" && Number.isInteger(v) && v >= 0 && v < n)) return null;
+  const par = p as number[];
+  for (let i = 0; i < n; i++) { let x = i, k = 0; while (par[x] !== x) { x = par[x]!; if (++k > n) return null; } }
+  return par;
+}
+export const unionFindAdapter: DataStructureAdapter = {
+  id: "union-find",
+  canHandle: (state) => collectArrays(state).some((r) => !r.released && forestOf(r)),
+  interpret(state) {
+    const out: Scene[] = [];
+    for (const r of collectArrays(state)) {
+      const par = r.released ? null : forestOf(r);
+      if (!par) continue;
+      const pr = prevOf(state, r.id), prevPar = pr && !pr.released ? forestOf(pr) : null;
+      const n = par.length, kids: number[][] = par.map(() => []), roots: number[] = [];
+      par.forEach((p, i) => (p === i ? roots.push(i) : kids[p]!.push(i)));
+      const label = r.label.split(" → ")[0]!;
+      const s = newScene(`${r.id}:forest`, "graph", `Union-find forest ${label} — ${roots.length} sets`, 0.8,
+        `'${label}' holds valid indices that form a forest (each element reaches a root r with ${label}[r] == r)`);
+      const { pos } = layoutTree(roots.map(String), (id) => kids[Number(id)]!.map(String), 56, 76);
+      for (let i = 0; i < n; i++) {
+        const q = pos.get(String(i))!;
+        s.nodes.push({ id: `${s.id}.v${i}`, label: String(i), x: q.x, y: q.y, w: 40, h: 40, shape: "circle", index: i,
+          status: prevPar && prevPar[i] !== par[i] ? "changed" : "live", doubleBorder: par[i] === i });
+        if (par[i] !== i) s.edges.push({ id: `${s.id}.${i}>${par[i]}`, from: `${s.id}.v${i}`, to: `${s.id}.v${par[i]}`, kind: "edge", directed: true, changed: !!prevPar && prevPar[i] !== par[i] });
+      }
+      s.notes.push(`Each element points at ${label}[i]; roots (double border) are the set representatives.`);
+      fit(s); out.push(s);
+    }
+    return out;
+  },
+};
