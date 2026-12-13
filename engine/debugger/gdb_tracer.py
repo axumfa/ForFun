@@ -1,7 +1,7 @@
 """GDB backend: single-steps a -O0 -g debuggee and writes trace schema v5 (JSONL).
 Run:  gdb -q -batch -x gdb_tracer.py --args ./prog    with DSV_* env vars (see CONFIG).
 Principle: every value written here was read from the debuggee's memory; nothing is inferred or invented."""
-import gdb, glob, itertools, json, os, re, shlex, signal, sys, threading, time
+import bisect, gdb, glob, itertools, json, os, re, shlex, signal, sys, threading, time
 
 SCHEMA = 6
 E = os.environ
@@ -96,7 +96,7 @@ def register_inplace(v):
         if info is None or info["state"] != "LIVE": return
         size = v["_M_ptr"].type.strip_typedefs().target().strip_typedefs().sizeof
         if size <= 0 or not (pi < p and p + size <= pi + info["size"]): return
-        allocs[p] = {"size": size, "state": "LIVE"}; children.setdefault(pi, []).append(p); _cache.clear(); _dirty_now[0] = True      # rare (make_shared): start over
+        allocs[p] = {"size": size, "state": "LIVE"}; children.setdefault(pi, []).append(p); _cache.clear(); _dirty_now[0] = True; _aver[0] += 1      # rare (make_shared): start over
     except Exception: pass
 
 def classify(addr):
@@ -145,38 +145,72 @@ _coll = [None]       # list receiving the objects discovered while one value / o
 _objs = [None]       # the snapshot's object table: discovery only for it (cross-checks read into throwaway dicts)
 _ext = [False]       # the object being parsed depends on memory outside itself
 _ptrs = [None]       # raw pointer values classified while parsing one object
-_cache = {}          # base -> (type name, bytes, entry, discovered children, pointer values, type object)
+_cache = {}          # base -> (type name, bytes, entry, discovered children, pointer values, type object, key (hex base), children reversed (stack order))
 _changed = []        # (start, end) of blocks whose allocation status changed since the last snapshot
 _mem = {}            # base -> bytes of each LIVE allocation (<= 1 MiB), read in a few contiguous spans per snapshot
 CACHE_MAX_BYTES = 1 << 20
 _roots = []          # this snapshot's top-level values' discovered objects, in reading order (one list per value)
 _dirty_now = [False] # the allocation table changed while values were read (make_shared registration)
 _dirty_obj = [False] # an object of this snapshot was not cacheable (depends on other memory / not in _mem)
-_prev = {"sig": None, "objs": None, "clean": False}
+_prev = {"sig": None, "objs": None, "clean": False, "prefix": [], "vis": None, "multi": False, "relinked": False}   # of the last full walk; prefix[i] = table size after root i
+_multi = [False]     # during a walk: some object was reached by pointers of two different types (the first one decides how it is read)
 _spans = {"layout": None, "bytes": []}       # span layout (recomputed when allocations change) and each span's last bytes
+_aver = [0]          # allocation-table version: bumped whenever `allocs` changes (shim log lines applied, make_shared registration)
+_lists = {"ver": -1, "live": [], "freed": []}  # per version: LIVE and FREED blocks in `allocs` order, as (base, key)
+_ghosts = {}         # base -> (type object, entry) of a FREED block's table entry, reused while its type is the same
+_stats = {"reused": 0, "patched": 0, "walked": 0}    # how each stop's object table was made (end record `snapshots`, diagnostics/tests)
+CHUNK, BIG_CHUNK = 256, 4096   # a changed span is compared in BIG_CHUNK, then CHUNK pieces to find the blocks whose bytes changed
 CACHE = E.get("DSV_NO_CACHE") != "1"     # DSV_NO_CACHE=1: test hook, re-parse every object at every stop (the reference the cache must equal)
 
 def load_mem(layout_changed):
-    """Read the LIVE blocks (<= 1 MiB) in a few contiguous spans. The span layout is recomputed only when allocations changed; only spans whose
-    bytes changed are re-sliced into _mem. Returns True when no span's bytes changed since the last call (and the layout is the same)."""
+    """Read the LIVE blocks (<= 1 MiB) in a few contiguous spans. The span layout is recomputed only when allocations changed. Returns (same, dirty):
+    `same` when no span's bytes changed (and the layout is the same); `dirty` = every block whose bytes may have changed (a superset: all blocks
+    overlapping a differing CHUNK), re-sliced into _mem; the other blocks' _mem bytes are unchanged and still current. With a new layout every block
+    is re-sliced and `dirty` is not meaningful (callers do not use it then)."""
     if layout_changed or _spans["layout"] is None:
         live = sorted((b, i["size"]) for b, i in allocs.items() if i["state"] == "LIVE" and 0 < i["size"] <= CACHE_MAX_BYTES)
         spans = []
         for b, sz in live:
             if spans and b <= spans[-1][1] + 512 and b + sz - spans[-1][0] <= CACHE_MAX_BYTES: spans[-1][1] = max(spans[-1][1], b + sz); spans[-1][2].append((b, sz))
             else: spans.append([b, b + sz, [(b, sz)]])
+        for sp in spans:          # block starts and the running maximum of block ends (blocks can nest: a make_shared object inside its control block)
+            starts, pmax, m = [], [], 0
+            for b, sz in sp[2]: starts.append(b); m = max(m, b + sz); pmax.append(m)
+            sp.extend((starts, pmax))
         _spans["layout"], _spans["bytes"] = spans, [None] * len(spans); _mem.clear()
-    same = not layout_changed
+    same = not layout_changed; dirty = set()
     inf = gdb.selected_inferior()
-    for k, (st, en, blocks) in enumerate(_spans["layout"]):
+    for k, (st, en, blocks, starts, pmax) in enumerate(_spans["layout"]):
         try: m = bytes(inf.read_memory(st, en - st))
         except Exception: m = None                    # not cached this stop
-        if m is not None and m == _spans["bytes"][k]: continue
+        old = _spans["bytes"][k]
+        if m is not None and m == old: continue
         same = False; _spans["bytes"][k] = m
-        for b, sz in blocks:
-            if m is None: _mem.pop(b, None)
-            else: _mem[b] = m[b - st:b - st + sz]
-    return same
+        if m is None or old is None or len(old) != len(m):
+            for b, sz in blocks:
+                dirty.add(b)
+                if m is None: _mem.pop(b, None)
+                else: _mem[b] = m[b - st:b - st + sz]
+            continue
+        for lo, hi in diff_ranges(old, m):
+            j = bisect.bisect_right(starts, st + hi - 1) - 1
+            while j >= 0 and pmax[j] > st + lo:       # every block overlapping [lo, hi): none at or before j once the running max end is <= lo
+                b, sz = blocks[j]
+                if b + sz > st + lo: _mem[b] = m[b - st:b - st + sz]; dirty.add(b)
+                j -= 1
+    return same, dirty
+
+def diff_ranges(a, b):
+    """Offsets [lo, hi) covering every byte where the equal-length byte strings a and b differ, CHUNK-aligned (coarse BIG_CHUNK pass first)."""
+    out, n = [], len(a)
+    for i in range(0, n, BIG_CHUNK):
+        if a[i:i + BIG_CHUNK] == b[i:i + BIG_CHUNK]: continue
+        for j in range(i, min(i + BIG_CHUNK, n), CHUNK):
+            if a[j:j + CHUNK] != b[j:j + CHUNK]:
+                hi = min(j + CHUNK, n)
+                if out and out[-1][1] == j: out[-1][1] = hi
+                else: out.append([j, hi])
+    return out
 
 def invalidate():
     """Drop cached objects that lie in, or point into, a block whose allocation status changed (a pointer's kind object/freed/unresolved may differ now)."""
@@ -188,9 +222,20 @@ def discover(base, ty, objs):
     if _coll[0] is not None and objs is _objs[0]: _coll[0].append((base, ty, True))
 
 def drain(objs):
-    while _stack:
-        base, ty, gated = _stack.pop()
-        if hx(base) in objs or (gated and len(objs) >= MAX_OBJECTS): continue
+    """Read the pending objects. A cache hit (bytes and type unchanged) is handled inline: it is most of the objects at most stops."""
+    st, cache, mem, kn, use = _stack, _cache, _mem, known, CACHE
+    while st:
+        base, ty, gated = st.pop()
+        c = cache.get(base)
+        key = c[6] if c is not None else hx(base)
+        if key in objs:
+            if c is not None and c[5] is not ty and c[0] != tname(ty): _multi[0] = True
+            continue
+        if gated and len(objs) >= MAX_OBJECTS: continue
+        if use and c is not None:
+            raw = mem.get(base)
+            if raw is not None and (raw is c[1] or raw == c[1]) and (c[5] is ty or c[0] == tname(ty)):
+                objs[key] = c[2]; kn[base] = ty; st.extend(c[7]); continue
         read_heap(base, ty, objs)
 
 def read_top(v, objs):
@@ -243,7 +288,7 @@ def read_heap(base, ty, objs):
     info = allocs[base]; known[base] = ty
     raw, c = _mem.get(base), _cache.get(base)
     if CACHE and c is not None and raw is not None and c[1] == raw and (c[5] is ty or c[0] == tname(ty)):    # children replayed from the cache carry the same type object
-        objs[key] = c[2]; _stack.extend(reversed(c[3])); return
+        objs[key] = c[2]; _stack.extend(c[7]); return
     tn, tt = tname(ty), ty.strip_typedefs()
     ent = {"type": tn, "state": "LIVE", "size": info["size"]}
     objs[key] = ent
@@ -267,7 +312,7 @@ def read_heap(base, ty, objs):
     finally:
         ext, ptrs = _ext[0], _ptrs[0]
         _coll[0], _ext[0], _ptrs[0] = saved
-    if raw is not None and not ext: _cache[base] = (tn, raw, ent, kids, ptrs, ty)
+    if raw is not None and not ext: _cache[base] = (tn, raw, ent, kids, ptrs, ty, key, tuple(reversed(kids)))
     else: _cache.pop(base, None); _dirty_obj[0] = True
     _stack.extend(reversed(kids))
 
@@ -687,7 +732,8 @@ def stale_hidden(name, v):
     except Exception: return False
 
 def snapshot():
-    read_log(); alloc_changed = bool(_changed); invalidate(); mem_same = load_mem(alloc_changed); objs = {}; frames = []; gsal = None
+    read_log(); alloc_changed = bool(_changed); invalidate(); mem_same, dirty = load_mem(alloc_changed); objs = {}; frames = []; gsal = None
+    if alloc_changed: _aver[0] += 1
     _objs[0] = objs; del _stack[:]; del _roots[:]; _dirty_now[0] = False
     f = gdb.newest_frame()
     while f is not None:
@@ -714,17 +760,113 @@ def snapshot():
     # (a traversal loop moving a local pointer), the previous table is the answer, as the same dict. Uncacheable objects (their rendering reads other
     # memory) rule this out, as does any allocation change, including one made while reading values (make_shared).
     sig = tuple(tuple((b, tname(ty), g) for b, ty, g in kids) for kids in _roots)
-    if CACHE and mem_same and not alloc_changed and not _dirty_now[0] and _prev["clean"] and sig == _prev["sig"] and _prev["objs"] is not None:
-        return {"frames": frames, "objects": _prev["objs"]}
-    _dirty_obj[0] = False
-    for kids in _roots: _stack.extend(reversed(kids)); drain(objs)
+    # Without a full walk: when no allocation changed and the last walk's table was fully cacheable, the table a full walk would build now is the
+    # previous one with the changed objects re-read, provided (1) it would hold the same objects with the same types (same_mapping, or the walk
+    # order itself is unchanged: roots_compatible) and (2) no re-read object points elsewhere than before (patch_table). Event order follows the
+    # table's order, which can differ from a full walk's only when the roots differ; it matters only when two or more objects changed.
+    if CACHE and not alloc_changed and not _dirty_now[0] and _prev["clean"] and _prev["objs"] is not None:
+        ordered, mapping = roots_compatible(sig), same_mapping(sig)
+        if ordered or mapping:
+            if mem_same:
+                _stats["reused"] += 1
+                return {"frames": frames, "objects": _prev["objs"]}
+            t = patch_table(dirty, ordered, mapping)
+            if t is not None:
+                _stats["patched"] += 1; _prev["objs"] = t
+                return {"frames": frames, "objects": t}
+    _stats["walked"] += 1
+    del _stack[:]; _objs[0] = objs
+    _dirty_obj[0] = False; _multi[0] = False; prefix = []
+    for kids in _roots: _stack.extend(reversed(kids)); drain(objs); prefix.append(len(objs))
     # Objects no longer reachable from any local stay visible (leaks, detached nodes): re-read by remembered type.
-    for b, i in list(allocs.items()):
-        if i["state"] == "LIVE" and hx(b) not in objs and b in known: _stack.append((b, known[b], False)); drain(objs)
-    for b, i in allocs.items():
-        if i["state"] == "FREED" and b in known: objs.setdefault(hx(b), {"type": tname(known[b]), "state": "FREED", "size": i["size"]})
-    _prev.update(sig=sig, objs=objs, clean=not _dirty_obj[0] and not _dirty_now[0])
+    live, freed = alloc_lists()
+    for b, key in live:
+        if key not in objs and b in known: _stack.append((b, known[b], False)); drain(objs)
+    for b, key in freed:
+        ty = known.get(b)
+        if ty is None or key in objs: continue
+        g = _ghosts.get(b)
+        if g is None or g[0] is not ty or g[1]["size"] != allocs[b]["size"]: g = _ghosts[b] = (ty, {"type": tname(ty), "state": "FREED", "size": allocs[b]["size"]})
+        objs[key] = g[1]
+    _prev.update(sig=sig, objs=objs, clean=not _dirty_obj[0] and not _dirty_now[0], prefix=prefix, vis=None, multi=_multi[0], relinked=False)
     return {"frames": frames, "objects": objs}
+
+def roots_compatible(sig):
+    """Would a full walk from these roots visit the same objects in the same order as the last full walk did? The roots are each top-level
+    value's discovered objects, in reading order (`sig`). True when the roots up to the first difference are the same, the last walk's roots
+    from there on found no object of their own, and every object the new roots from there on point at was already found by the roots before
+    them (so it is skipped). A local pointer moving along a structure (`p = p->next`) is the common case. Valid only while no object's children
+    changed since that walk (patch_table checks this for the objects it re-reads)."""
+    old, pre = _prev["sig"], _prev["prefix"]
+    if old is None or _prev["relinked"]: return False       # a pointer changed since that walk: its order says nothing about the current one
+    if sig == old: return True
+    j, n = 0, min(len(sig), len(old))
+    while j < n and sig[j] == old[j]: j += 1
+    seen = pre[j - 1] if j else 0
+    if pre and pre[-1] != seen: return False             # a later root of the last walk found objects of its own
+    if _prev["vis"] is None: _prev["vis"] = set(itertools.islice(_prev["objs"], pre[-1] if pre else 0))
+    vis = _prev["vis"]
+    return all(hx(b) in vis for kids in sig[j:] for b, _, _ in kids)
+
+def alloc_lists():
+    """LIVE and FREED blocks of `allocs`, in its order, as (base, key); rebuilt only when the allocation table changed (its version)."""
+    if _lists["ver"] != _aver[0]:
+        lv, fr = [], []
+        for b, i in allocs.items(): (lv if i["state"] == "LIVE" else fr if i["state"] == "FREED" else []).append((b, hx(b)))
+        _lists.update(ver=_aver[0], live=lv, freed=fr)
+        for b in [b for b in _ghosts if allocs.get(b, {}).get("state") != "FREED"]: del _ghosts[b]
+    return _lists["live"], _lists["freed"]
+
+def same_mapping(sig):
+    """Would a full walk from these roots build a table with the same objects and types as the previous one (in whatever order)? Yes when every
+    object the roots point at is already in the table as the cached entry read with the same type, no object was reached by two pointer types
+    in the last walk (then the walk order would decide its type), and the table is below MAX_OBJECTS (the cap never drops an object). Then the
+    roots reach only objects of the table (children unchanged), and the leftover pass adds the same remaining LIVE typed blocks."""
+    prev = _prev["objs"]
+    if _prev["multi"] or len(prev) >= MAX_OBJECTS: return False
+    for kids in sig:
+        for b, tn, _ in kids:
+            c = _cache.get(b)
+            if c is None or c[0] != tn or prev.get(c[6]) is not c[2]: return False
+    return True
+
+def patch_table(dirty, ordered, mapping):
+    """Heap bytes changed but no allocation did (`p->val *= 2`, a swap of two values): re-read only the blocks whose bytes changed, into a copy
+    of the previous table (same order). Exact only when every re-read object is still cacheable and discovers exactly the children it did before
+    (same bases, types and gating): then the objects and their entries equal a full walk's. With `ordered` (roots_compatible) the order is the
+    walk's too; otherwise at most one object may change (events follow the table's order, so a single event cannot be out of order).
+    A re-read object whose pointers changed (`tail->next = n`) is accepted only with `mapping` (same_mapping) and when every object it now points
+    at is already in the table as the cached entry read with that type: the objects and types stay those of a full walk (one that lost its last
+    incoming pointer stays as a leftover, read by the same remembered type). The walk order may then differ: only one object may change, and
+    roots_compatible is off until the next full walk.
+    Returns None otherwise (the caller does the full walk; the re-read entries are then cache hits)."""
+    prev = _prev["objs"]; upd = {}; relinked = False
+    tmp = {}; _objs[0] = tmp; _dirty_obj[0] = False
+    try:
+        for b in dirty:
+            c = _cache.get(b)
+            key = hx(b)
+            if key not in prev: continue                 # not in the table (never typed, or never reached): a full walk would not read it either
+            if c is None or prev[key] is not c[2]: return None
+            del _stack[:]
+            read_heap(b, c[5], tmp)
+            nc = _cache.get(b)
+            if nc is c: continue                          # its bytes did not change (the dirty set is a superset): a cache hit, the same entry
+            if nc is None or _dirty_now[0] or _dirty_obj[0]: return None
+            if [(k, tname(t), g) for k, t, g in nc[3]] != [(k, tname(t), g) for k, t, g in c[3]]:
+                if not mapping: return None
+                for k, t, _ in nc[3]:
+                    kc = _cache.get(k)
+                    if kc is None or kc[0] != tname(t) or prev.get(kc[6]) is not kc[2]: return None
+                relinked = True
+            upd[key] = nc[2]
+    finally:
+        del _stack[:]; _objs[0] = None
+    if not upd: return prev                          # only bytes between blocks changed (allocator bookkeeping): the same table
+    if (relinked or not ordered) and len(upd) > 1: return None     # events would follow this table's order, which may differ from the walk's
+    if relinked: _prev["relinked"] = True
+    t = dict(prev); t.update(upd)
+    return t
 
 def slim(v):
     """local_changed carries old/new values only for the explanation text; a container's entries (up to MAX_STL, already in `frames`) are left out."""
@@ -943,6 +1085,7 @@ def end(reason, code=None, message=None, **extra):
                     "budgetExceeded": sub["budget"], "armedAtEnd": sub["live"], "truncated": sub["trunc_lines"][:20], "disarmedLines": [list(k) for k in sub["disarmed"][:20]],
                     "droppedByLine": [[l, c] for l, c in sorted(sub["dropped_by"].items(), key=lambda x: -x[1])[:5]]}
     if sub["failed"] or sub["note"]: r["subStep"]["note"] = sub["failed"] or sub["note"]
+    r["snapshots"] = dict(_stats)
     if message: r["message"] = message
     r.update(extra)
     if double_frees: r["doubleFrees"] = double_frees
