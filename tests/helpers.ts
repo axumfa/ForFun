@@ -4,12 +4,13 @@ import { runTrace, type RunnerConfig } from "../extension/src/execution/runner.t
 import { History, type RuntimeState } from "../core/snapshots/history.ts";
 import { interpret, type InterpretOptions } from "../core/adapters/index.ts";
 import type { Scene } from "../core/models/scene.ts";
+import type { Trace } from "../core/events/types.ts";
 
 export const root = path.resolve(import.meta.dirname, "..");
 export const cfg: RunnerConfig = { engineDir: path.join(root, "engine"), compiler: "g++", gdb: "gdb", std: "c++17", extraFlags: [],
   compileTimeoutMs: 30000, runTimeoutMs: 60000, maxSteps: 20000, maxOutputBytes: 1 << 20, maxMemoryMB: 0, isolateNetwork: false, sandbox: "auto" };
 
-export interface Loaded { history: History; output: string; source: string; lines: string[]; file: string; }
+export interface Loaded { history: History; output: string; source: string; lines: string[]; file: string; end: Trace["end"]; }
 const cache = new Map<string, Promise<Loaded>>();
 export function load(rel: string, setup?: string): Promise<Loaded> {
   const key = rel + "|" + (setup ?? "");
@@ -17,7 +18,7 @@ export function load(rel: string, setup?: string): Promise<Loaded> {
     const file = path.join(root, "examples", rel);
     const r = await runTrace(file, { ...cfg, entry: setup ? { setup } : undefined });
     const source = fs.readFileSync(file, "utf8");
-    return { history: new History(r.trace), output: r.programOutput, source, lines: source.split("\n"), file };
+    return { history: new History(r.trace), output: r.programOutput, source, lines: source.split("\n"), file, end: r.trace.end };
   })());
   return cache.get(key)!;
 }
