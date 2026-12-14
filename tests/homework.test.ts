@@ -2,20 +2,33 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { load, stepAt, scenesAt, root } from "./helpers.ts";
+import { load, stepAt, scenesAt, root, outEdges } from "./helpers.ts";
+import type { Scene } from "../core/models/scene.ts";
 
 /**
  * Regression sweep: student-style homework programs (examples/homework). For each one the program must exit normally,
  * print what it prints today, and the visualizer must draw the listed structures at `return 0;` in main.
- * `labels` is the expected prefix of the scene's node labels in scene order (trailing cells may be uninitialised).
+ * `labels` is the expected prefix of the scene's node labels in scene order (trailing cells may be uninitialised); for a
+ * binary tree it is the pre-order walk from the root, because scene order follows allocation order, which is unspecified
+ * for nested `new` in one expression (GCC versions differ).
  */
 interface Want { kind: string; title?: string; labels: string[] }
 const T = (kind: string, labels: (string | number)[], title?: string): Want => ({ kind, title, labels: labels.map(String) });
+/** Labels in pre-order from the root of a binary-tree scene (root = the node no left/right edge points at). */
+function preorder(s: Scene): string[] {
+  const child = new Set(s.edges.filter((e) => e.kind === "left" || e.kind === "right").map((e) => e.to));
+  const walk = (id: string | undefined): string[] => {
+    if (!id) return [];
+    return [s.nodes.find((n) => n.id === id)!.label, ...walk(outEdges(s, id, "left")[0]?.to), ...walk(outEdges(s, id, "right")[0]?.to)];
+  };
+  return walk(s.nodes.find((n) => !child.has(n.id))?.id);
+}
+const labelsOf = (s: Scene) => (s.kind === "binary-tree" ? preorder(s) : s.nodes.map((n) => n.label));
 const cases: Record<string, { out: string; scenes: Want[] }> = {
   "adj_matrix.cpp": { out: "0 1 2 3 4", scenes: [T("graph", [0, 1, 2, 3, 4], "adjacency matrix"), T("array", ["true", "true", "true", "true", "true"], "seen")] },
-  "avl_class.cpp": { out: "30 20 10 25 40 50", scenes: [T("binary-tree", [10, 20, 30, 40, 50, 25])] },
-  "bst_delete.cpp": { out: "20 40 60 70 80", scenes: [T("binary-tree", [60, 40, 70, 20, 80])] },
-  "bst_parent.cpp": { out: "1 3 6 8 10 14", scenes: [T("binary-tree", [8, 3, 10, 1, 6, 14])] },
+  "avl_class.cpp": { out: "30 20 10 25 40 50", scenes: [T("binary-tree", [30, 20, 10, 25, 40, 50])] },
+  "bst_delete.cpp": { out: "20 40 60 70 80", scenes: [T("binary-tree", [60, 40, 20, 70, 80])] },
+  "bst_parent.cpp": { out: "1 3 6 8 10 14", scenes: [T("binary-tree", [8, 3, 1, 6, 10, 14])] },
   "c_dll_delete.c": { out: "11 22 44 55", scenes: [T("doubly-linked-list", [11, 22, 44, 55])] },
   "c_graph_bfs.c": { out: "0 2 1 4 3", scenes: [T("graph", [0, 1, 2, 3, 4], "adjacency list"), T("queue", [0, 2, 1, 4, 3])] },
   "c_hash_chain.c": { out: "4", scenes: [T("hash-table", [], "5 buckets, 4 entries")] },
@@ -71,7 +84,7 @@ for (const [file, want] of Object.entries(cases)) {
     for (const w of want.scenes) {
       const sc = scenes.find((s) => s.kind === w.kind && (!w.title || s.title.includes(w.title)));
       assert.ok(sc, `no ${w.kind} scene${w.title ? ` titled *${w.title}*` : ""}; scenes:\n${dump()}`);
-      assert.deepEqual(sc.nodes.slice(0, w.labels.length).map((n) => n.label), w.labels, `scene ${sc.title}`);
+      assert.deepEqual(labelsOf(sc).slice(0, w.labels.length), w.labels, `scene ${sc.title}`);
     }
     for (const s of scenes) assert.doesNotMatch(`${s.title} ${s.nodes.map((n) => n.label).join(" ")}`, /\b_M_|_Bit_type|__gnu_cxx/, s.title);
   });
