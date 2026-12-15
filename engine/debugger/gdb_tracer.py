@@ -1,7 +1,7 @@
 """GDB backend: single-steps a -O0 -g debuggee and writes trace schema v5 (JSONL).
 Run:  gdb -q -batch -x gdb_tracer.py --args ./prog    with DSV_* env vars (see CONFIG).
 Principle: every value written here was read from the debuggee's memory; nothing is inferred or invented."""
-import bisect, gdb, glob, itertools, json, os, re, shlex, signal, sys, threading, time
+import bisect, gdb, glob, itertools, json, math, os, re, shlex, signal, sys, threading, time
 
 SCHEMA = 6
 E = os.environ
@@ -33,6 +33,9 @@ known = {}         # base -> gdb.Type of element/struct (learned the first time 
 double_frees = []
 logpos = 0
 hx = hex
+def fnum(x):
+    """JSON has no NaN/Infinity literals (json.dumps would write invalid JSON): non-finite floats go as "nan" / "inf" / "-inf"."""
+    return x if math.isfinite(x) else ("nan" if x != x else ("inf" if x > 0 else "-inf"))
 
 def tname(ty):
     """One spelling per type. A struct/union/enum with a tag is named by its tag however it was reached ("struct Node", "Node", or a
@@ -643,7 +646,7 @@ def read_val(v, objs, depth=0):
         if t.code == gdb.TYPE_CODE_ENUM: return str(v)
         if t.code in (gdb.TYPE_CODE_INT, gdb.TYPE_CODE_CHAR): return int(v)
         if t.code == gdb.TYPE_CODE_BOOL: return bool(v)
-        if t.code == gdb.TYPE_CODE_FLT: return float(v)
+        if t.code == gdb.TYPE_CODE_FLT: return fnum(float(v))
         if t.code == gdb.TYPE_CODE_ARRAY:
             lo, hi = t.range(); n = min(hi - lo + 1, MAX_ELEMS)
             r = {"kind": "array", "elemType": tname(t.target()), "elems": [read_val(v[lo + i], objs, depth + 1) for i in range(n)]}
@@ -942,7 +945,7 @@ def encode_frames(frames):
 def write(rec):
     if rec.get("kind") == "step" and sub["cut"]: rec["subCut"] = sub["cut"]; sub["cut"] = None     # first record after a budget cut: the rest was shown whole
     if rec.get("kind") == "step" and os.environ.get("DSV_NO_DELTA") != "1": rec["frames"] = encode_frames(rec["frames"])
-    rec["schema"] = SCHEMA; OUT.write(json.dumps(rec, separators=(",", ":")) + "\n"); OUT.flush()
+    rec["schema"] = SCHEMA; OUT.write(json.dumps(rec, separators=(",", ":"), allow_nan=False) + "\n"); OUT.flush()
 
 # --- M9: sub-line stepping. Internal breakpoints at the DWARF rows (statements) of the line being executed; `step` is interrupted at each,
 # a snapshot is taken (dropped when nothing changed) and `step` continues. Breakpoints are removed on every way a step can end (disarm_all). ---
