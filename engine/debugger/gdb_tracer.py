@@ -1117,18 +1117,23 @@ def watchdog():
             deadline[0] = None; stalled[0] = True
             try: os.kill(gdb.selected_inferior().pid, signal.SIGINT)
             except Exception: pass
-def start_thread(fn):
+def start_thread(fn, name):
     """Start a helper thread with ALL signals blocked. gdb waits for the program's stops in sigsuspend on its main thread; a Python thread that does
     not block SIGCHLD can receive that process-directed signal instead, and gdb then waits forever (seen: ~1 run in 2000 under load hung before
     its first step, the program in ptrace stop, gdb in sigsuspend). gdb >= 13 has gdb.block_signals() for exactly this; older gdb: by hand."""
-    t = threading.Thread(target=fn, daemon=True)
+    def run():
+        try:                                                         # named in ps / eu-stack / tests (Python < 3.14 does not set the native name)
+            with open("/proc/thread-self/comm", "w") as f: f.write("dsv-" + name)
+        except OSError: pass
+        fn()
+    t = threading.Thread(target=run, name="dsv-" + name, daemon=True)
     if hasattr(gdb, "block_signals"):
         with gdb.block_signals(): t.start()
         return
     old = signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())     # the new thread inherits this mask
     try: t.start()
     finally: signal.pthread_sigmask(signal.SIG_SETMASK, old)
-start_thread(watchdog)
+start_thread(watchdog, "watchdog")
 
 def alive():
     inf = gdb.selected_inferior()
