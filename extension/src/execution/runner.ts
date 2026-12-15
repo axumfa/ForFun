@@ -79,6 +79,12 @@ export function bwrapArgs(work: string, allowRead: string[]): string[] {
   return a;
 }
 
+/** The tracer's last startup phase (`dsv-phase:` lines on gdb's stderr) and the end of gdb's other output: where a run that never reached its first step got stuck. */
+export function startupReport(stderr: string): string {
+  const phases = [...stderr.matchAll(/^dsv-phase: (.*)$/gm)].map((m) => m[1]!.trim());
+  const rest = stderr.replace(/^dsv-phase: .*\n?/gm, "").trim();
+  return ` (${phases.length ? `last tracer phase: ${phases.at(-1)}` : "the tracer never started"})` + (rest ? `; debugger output:\n${rest.slice(-1500)}` : "");
+}
 interface Exec { code: number | null; stdout: string; stderr: string; timedOut: boolean; }
 
 /** Run a command in its own process group with a wall-clock timeout and a bounded output buffer. */
@@ -300,7 +306,7 @@ export async function runTrace(sourceFile: string, cfg: RunnerConfig, workRoot =
       { ...lim, env, timeoutMs: cfg.runTimeoutMs, cpuSeconds: Math.ceil(cfg.runTimeoutMs / 1000) + 5, isolateNetwork: cfg.isolateNetwork, wrap });
     const raw = fs.existsSync(traceOut) ? fs.readFileSync(traceOut, "utf8") : "";
     if (!raw) {
-      if (r.timedOut) throw new RunnerError(`execution timed out after ${cfg.runTimeoutMs} ms before the first step`);
+      if (r.timedOut) throw new RunnerError(`execution timed out after ${cfg.runTimeoutMs} ms before the first step${startupReport(r.stderr)}`);
       throw new RunnerError(`debugger produced no trace (exit ${String(r.code)}):\n${r.stderr || r.stdout}`);
     }
     const trace = parseTrace(raw);

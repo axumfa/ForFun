@@ -942,6 +942,19 @@ def encode_frames(frames):
     _last_frames = frames
     return out
 
+def phase(name):
+    """Startup progress on gdb's stderr, until the first step is written: a run that times out before its first step reports how far it got
+    (otherwise a hang there leaves no trace at all). DSV_TEST_HANG_AT=<name>: test hook, stall at that phase."""
+    sys.stderr.write("dsv-phase: %s\n" % name); sys.stderr.flush()
+    if name == "stopped at main" and E.get("DSV_TEST_REPORT_MASKS") == "1":     # test hook: each thread's blocked-signal mask
+        for t in sorted(os.listdir("/proc/self/task")):
+            try:
+                st = open("/proc/self/task/%s/status" % t).read(); comm = open("/proc/self/task/%s/comm" % t).read().strip()
+                sys.stderr.write("dsv-mask: %s %d %s %s\n" % (t, os.getpid(), re.search(r"SigBlk:\s*([0-9a-f]+)", st).group(1), comm))
+            except OSError: pass
+        sys.stderr.flush()
+    if E.get("DSV_TEST_HANG_AT") == name: time.sleep(3600)
+
 def write(rec):
     if rec.get("kind") == "step" and sub["cut"]: rec["subCut"] = sub["cut"]; sub["cut"] = None     # first record after a budget cut: the rest was shown whole
     if rec.get("kind") == "step" and os.environ.get("DSV_NO_DELTA") != "1": rec["frames"] = encode_frames(rec["frames"])
@@ -1104,7 +1117,18 @@ def watchdog():
             deadline[0] = None; stalled[0] = True
             try: os.kill(gdb.selected_inferior().pid, signal.SIGINT)
             except Exception: pass
-threading.Thread(target=watchdog, daemon=True).start()
+def start_thread(fn):
+    """Start a helper thread with ALL signals blocked. gdb waits for the program's stops in sigsuspend on its main thread; a Python thread that does
+    not block SIGCHLD can receive that process-directed signal instead, and gdb then waits forever (seen: ~1 run in 2000 under load hung before
+    its first step, the program in ptrace stop, gdb in sigsuspend). gdb >= 13 has gdb.block_signals() for exactly this; older gdb: by hand."""
+    t = threading.Thread(target=fn, daemon=True)
+    if hasattr(gdb, "block_signals"):
+        with gdb.block_signals(): t.start()
+        return
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())     # the new thread inherits this mask
+    try: t.start()
+    finally: signal.pthread_sigmask(signal.SIG_SETMASK, old)
+start_thread(watchdog)
 
 def alive():
     inf = gdb.selected_inferior()
@@ -1141,6 +1165,7 @@ def crash_end(prev, n):
     return True
 
 def main():
+    phase("setup")
     gdb.execute("set pagination off"); gdb.execute("set confirm off"); gdb.execute("set print thread-events off")
     # Preload via exec-wrapper, not `set environment`: gdb starts the program through /bin/sh, and a shim loaded into that shell
     # would claim the log (root pid) and then be disabled in the exec'd program. The wrapper runs after the shell.
@@ -1150,6 +1175,7 @@ def main():
     args = json.loads(E.get("DSV_ARGS") or "[]")
     if any(re.search(r"[\n\r\0]", a) for a in args): return end("error", None, "an argument contains a control character (newline, carriage return or NUL)")
     err = " 2> %s" % shlex.quote(E["DSV_PROG_ERR"]) if E.get("DSV_PROG_ERR") else ""        # the program's stderr, apart from gdb's own messages
+    phase("run")
     gdb.execute("run %s > %s%s < %s" % (" ".join(shlex.quote(a) for a in args), shlex.quote(E["DSV_PROG_OUT"]), err, shlex.quote(E.get("DSV_STDIN") or "/dev/null")), to_string=True)
     # C++ exceptions: gdb follows `step` through a throw only when it finds `_Unwind_DebugHook` in libgcc_s, which Ubuntu's stripped libgcc_s lacks (the
     # program then runs to its end from the throw, and the trace stops there). A breakpoint where a handler is entered makes the stop explicit: the main
@@ -1158,17 +1184,20 @@ def main():
     if E.get("DSV_NO_CATCH_BP") != "1":                  # DSV_NO_CATCH_BP: test hook, behave as before
         try: gdb.Breakpoint("__cxa_begin_catch", internal=True)
         except gdb.error: pass                           # C program / static libstdc++: nothing to catch
+    phase("stopped at main")
     prev = {"frames": [], "objects": {}}; n = 0; hit = None; subk = 0
     while True:
         if n >= MAX_STEPS: return end("step_limit", None, "stopped after %d steps" % n)
         try:
             sal = gdb.selected_frame().find_sal()
             if not file_key(sal):
+                if n == 0: phase("finish out of non-user code")
                 deadline[0] = time.time() + STALL_SECONDS
                 try: gdb.execute("finish", to_string=True)
                 finally: deadline[0] = None
                 if crash_end(prev, n): return
                 continue
+            if n == 0: phase("first snapshot")
             cur = snapshot(); fr = cur["frames"][0]
             if hit is not None:
                 if cur["frames"] == prev["frames"] and (cur["objects"] is prev["objects"] or cur["objects"] == prev["objects"]): sub["dropped"] += 1; sub["dropped_by"][sal.line] = sub["dropped_by"].get(sal.line, 0) + 1       # nothing changed here: not a stop worth showing
@@ -1184,12 +1213,14 @@ def main():
                 hit = None
             else:
                 subk = 0; col = 0
+                if n == 0: phase("arm")
                 try: col = reconcile_and_arm(file_key(sal), sal) or 0
                 except Exception as e: sub_log("sub-stepping error: %r" % (e,))
                 rec = {"kind": "step", "step": n, "fn": fr["fn"], "file": fr["file"], "line": sal.line, "depth": user_depth(cur["frames"]),
                        "frames": cur["frames"], "events": diff(prev, cur)}
                 if col > 0: rec["col"] = col                # the first statement of a split line
                 write(rec)
+                if n == 0: phase("first step written")
                 n += 1; prev = cur
                 if depth_end(cur): return
             stalled[0] = False; deadline[0] = time.time() + STALL_SECONDS
