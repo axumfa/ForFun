@@ -48,7 +48,7 @@ test("INVARIANT: the tracer's own threads block SIGCHLD (else gdb can miss the p
   try { log = (await runTrace(file, cfg)).log; } finally { delete process.env.DSV_TEST_REPORT_MASKS; }
   const threads = [...log.matchAll(/^dsv-mask: (\d+) (\d+) ([0-9a-f]+) (.*)$/gm)].map((m) => ({ tid: m[1], pid: m[2], blk: BigInt("0x" + m[3]), name: m[4] }));
   const others = threads.filter((t) => t.tid !== t.pid);
-  assert.ok(others.some((t) => /watch/.test(t.name)), `the watchdog thread is listed: ${JSON.stringify(threads.map((t) => t.name))}`);
+  assert.ok(others.some((t) => t.name === "dsv-watchdog"), `the watchdog thread is listed: ${JSON.stringify(threads.map((t) => t.name))}`);
   const SIGCHLD = 1n << 16n;
   for (const t of others) assert.ok(t.blk & SIGCHLD, `thread ${t.name} (${t.tid}) does not block SIGCHLD: SigBlk=${t.blk.toString(16)}`);
 });
