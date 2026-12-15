@@ -40,7 +40,7 @@ ever see full frames. `DSV_NO_DELTA=1` makes the tracer write full frames (used 
   `n = [color 0 red | 1 black, parent, left, right]` are *indices into `entries`* (-1 none, -2 the header), present only when the whole red-black tree was walked and
   every link cross-checked. `internal` is `{kind: rb, header, root}`, `{kind: list, header}` `{kind: hash, buckets}` or `{kind: deque, chunk, offset, chunks}` (`chunk` = elements per chunk, `offset` = slot of the first element in `chunks[0]`, `chunks` = chunk addresses; entry `id` = element address; `buckets[j]` = index into `entries` of bucket j's first node, -1 = empty; entries are in node-chain order and carry node `id`s; for `unordered_*` `source` is `walk` although the values come from the printer), otherwise `null` with `internalError` (custom allocator, layout mismatch,
   more than the cap, ...). A `list`'s links are implicit in the entry order.
-- Enums are strings (`"RED"`), bools are booleans.
+- Enums are strings (`"RED"`), bools are booleans. Floats are numbers, except NaN and ±infinity, which JSON cannot represent: they are the strings `"nan"`, `"inf"`, `"-inf"` (additive; such a trace used to be invalid JSON).
 
 ## Events
 `object_created {addr, obj_type, size, fields?|elems?, chars?}` (`chars`, additive and optional: names of the struct's char-typed fields, whose numeric values the viewer shows as characters; `int8_t`/`uint8_t` excluded), `object_freed {addr}`, `field_changed {addr, field, old, new}`,
