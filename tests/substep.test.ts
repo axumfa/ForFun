@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { runTrace, type RunnerConfig } from "../extension/src/execution/runner.ts";
 import { parseTrace } from "../core/events/types.ts";
+import { History } from "../core/snapshots/history.ts";
 import type { Step, Value } from "../core/events/types.ts";
 import { cfg, root } from "./helpers.ts";
 import { statementRange } from "../core/explain/columns.ts";
@@ -364,4 +365,54 @@ test("columns: every stop of a split line carries the column of the statement ab
   assert.deepEqual(shown, ["tmp = a;", "a = b;", "b = tmp;"]);
   const ret = r.trace.steps.find((s) => s.line === 5 && s.file === "main")!;            // the closing `}` has a single row
   assert.equal(ret.col, undefined);
+});
+
+// Writes inside ONE statement (the case "design B", instruction stepping, was meant for): GCC emits a statement row per assignment
+// operator, so the row breakpoints already split them, in source order. Measured on GCC 16 before writing this test; it pins that
+// down on every CI toolchain (GCC 15 and 11). A struct copy or a `new` with field initialisers is one assignment: one stop.
+test("writes inside one statement: chained and nested assignments are split per assignment, in evaluation order", async () => {
+  const code = `struct Node { int val; Node* next; };
+struct P { int a, b; };
+int main() {
+  int a = 0, b = 0, c = 0, i = 0, x = 1, y = 2;
+  int arr[2] = {0, 0};
+  P* p = new P{1, 2};
+  Node* head = nullptr; Node* tail = nullptr;
+  a = b = c = 5;
+  p->a = p->b = 0;
+  arr[i++] = 7;
+  x += y++;
+  head = tail = new Node{1, nullptr};
+  return a + b + c + p->a + arr[0] + x + head->val;
+}
+`;
+  const r = await trace(code);
+  const steps = r.trace.steps.filter((s) => s.file === "main" && s.fn === "main");
+  /** The distinct states (by `view`) from the line's first stop up to the first stop after it. */
+  const states = (text: string, view: (s: Step) => string) => {
+    const ln = code.split("\n").findIndex((t) => t.includes(text)) + 1;
+    const first = steps.findIndex((s) => s.line === ln);
+    let last = first; while (steps[last + 1]?.line === ln) last++;
+    const seq = steps.slice(first, last + 2).map(view);
+    const dump = steps.slice(first, last + 2).map((s) => `line ${s.line} sub=${s.sub ?? "-"}: ${view(s)}`).join("\n");
+    return { seq: seq.filter((v, k) => k === 0 || v !== seq[k - 1]), dump };
+  };
+  const h = new History(r.trace);
+  const heap = (s: Step, ptr: string, f: string) => {
+    const v = loc(s, ptr) as { obj?: string } | undefined;
+    const o = v?.obj ? h.stateAt(r.trace.steps.indexOf(s)).objects[v.obj] : undefined;
+    return o ? String(o.fields?.[f]) : "?";
+  };
+  let t = states("a = b = c = 5;", (s) => `${loc(s, "a")},${loc(s, "b")},${loc(s, "c")}`);
+  assert.deepEqual(t.seq, ["0,0,0", "0,0,5", "0,5,5", "5,5,5"], t.dump);
+  t = states("arr[i++] = 7;", (s) => `${loc(s, "i")},${JSON.stringify((loc(s, "arr") as { elems: Value[] }).elems)}`);
+  assert.deepEqual(t.seq, ["0,[0,0]", "1,[0,0]", "1,[7,0]"], t.dump);
+  t = states("x += y++;", (s) => `${loc(s, "x")},${loc(s, "y")}`);
+  assert.deepEqual(t.seq, ["1,2", "1,3", "3,3"], t.dump);
+  const ptr = (s: Step, n: string) => ((loc(s, n) as { ptr: string }).ptr === "0x0" ? "null" : "set");
+  t = states("head = tail = new Node", (s) => `${ptr(s, "head")},${ptr(s, "tail")}`);
+  assert.deepEqual(t.seq, ["null,null", "null,set", "set,set"], t.dump);
+  t = states("p->a = p->b = 0;", (s) => `${heap(s, "p", "a")},${heap(s, "p", "b")}`);
+  assert.deepEqual(t.seq, ["1,2", "1,0", "0,0"], t.dump);
+  assert.equal(r.trace.end?.subStep?.armedAtEnd, 0);
 });
