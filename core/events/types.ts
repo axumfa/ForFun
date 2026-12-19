@@ -100,7 +100,7 @@ export interface EndRecord {
   fn?: string; depth?: number;
   /** v5, optional: how sub-line stepping went (`note` = why it was off / not verified; `truncated` = lines that exceeded the per-line budget and were read whole). */
   /** How each stop's heap table was made: reused whole (nothing changed), patched (only bytes changed, no pointer), walked (full walk). Diagnostics. */
-  snapshots?: { reused: number; patched: number; walked: number };
+  snapshots?: { reused: number; patched: number; allocPatched?: number; walked: number };
   subStep?: { enabled: boolean; arch: string | null; subSteps: number; dropped: number; truncatedLines: number; budgetExceeded: boolean; armedAtEnd: number; truncated?: [string, number][]; droppedByLine?: [number, number][]; disarmedLines?: [string, number][]; note?: string };
 }
 export interface Trace { steps: Step[]; end: EndRecord | null; }
