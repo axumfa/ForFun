@@ -104,7 +104,7 @@ def register_inplace(v):
         if info is None or info["state"] != "LIVE": return
         size = v["_M_ptr"].type.strip_typedefs().target().strip_typedefs().sizeof
         if size <= 0 or not (pi < p and p + size <= pi + info["size"]): return
-        allocs[p] = {"size": size, "state": "LIVE"}; children.setdefault(pi, []).append(p); cache_clear(); _dirty_now[0] = True; _aver[0] += 1      # rare (make_shared): start over
+        allocs[p] = {"size": size, "state": "LIVE"}; children.setdefault(pi, []).append(p); cache_clear(); _spans["full"] = True; _dirty_now[0] = True; _aver[0] += 1      # rare (make_shared): start over
     except Exception: pass
 
 def classify(addr):
@@ -165,7 +165,7 @@ _dirty_now = [False] # the allocation table changed while values were read (make
 _dirty_obj = [False] # an object of this snapshot was not cacheable (depends on other memory / not in _mem)
 _prev = {"sig": None, "objs": None, "clean": False, "prefix": [], "vis": None, "multi": False, "relinked": False}   # of the last full walk; prefix[i] = table size after root i
 _multi = [False]     # during a walk: some object was reached by pointers of two different types (the first one decides how it is read)
-_spans = {"layout": None, "bytes": []}       # span layout (recomputed when allocations change) and each span's last bytes
+_spans = {"layout": None, "index": {}, "full": False, "fresh": set()}   # span layout (updated when allocations change; see build_spans), base -> its span, rebuild at the next change
 _aver = [0]          # allocation-table version: bumped whenever `allocs` changes (shim log lines applied, make_shared registration)
 _lists = {"ver": -1, "live": [], "freed": []}  # per version: LIVE and FREED blocks in `allocs` order, as (base, key)
 _ghosts = {}         # base -> (type object, entry) of a FREED block's table entry, reused while its type is the same
@@ -173,44 +173,98 @@ _stats = {"reused": 0, "patched": 0, "allocPatched": 0, "walked": 0}    # how ea
 CHUNK, BIG_CHUNK = 256, 4096   # a changed span is compared in BIG_CHUNK, then CHUNK pieces to find the blocks whose bytes changed
 CACHE = E.get("DSV_NO_CACHE") != "1"     # DSV_NO_CACHE=1: test hook, re-parse every object at every stop (the reference the cache must equal)
 
-def load_mem(layout_changed):
-    """Read the LIVE blocks (<= 1 MiB) in a few contiguous spans. The span layout is recomputed only when allocations changed. Returns (same, dirty):
-    `same` when no span's bytes changed (and the layout is the same); `dirty` = every block whose bytes may have changed (a superset: all blocks
-    overlapping a differing CHUNK), re-sliced into _mem; the other blocks' _mem bytes are unchanged and still current. With a new layout every block
-    is re-sliced and `dirty` = the blocks whose bytes differ from before (new blocks included)."""
-    if layout_changed or _spans["layout"] is None:
-        live = sorted((b, i["size"]) for b, i in allocs.items() if i["state"] == "LIVE" and 0 < i["size"] <= CACHE_MAX_BYTES)
-        spans = []
-        for b, sz in live:
-            if spans and b <= spans[-1][1] + 512 and b + sz - spans[-1][0] <= CACHE_MAX_BYTES: spans[-1][1] = max(spans[-1][1], b + sz); spans[-1][2].append((b, sz))
-            else: spans.append([b, b + sz, [(b, sz)]])
-        for sp in spans:          # block starts and the running maximum of block ends (blocks can nest: a make_shared object inside its control block)
-            starts, pmax, m = [], [], 0
-            for b, sz in sp[2]: starts.append(b); m = max(m, b + sz); pmax.append(m)
-            sp.extend((starts, pmax))
-        _spans["layout"], _spans["bytes"] = spans, [None] * len(spans); old_mem = dict(_mem); _mem.clear()
-    else: old_mem = None
+# A span is [start, end, blocks [(base, size)] sorted by base, starts, running max of block ends, nested?, last bytes read, start of those bytes].
+SP_ST, SP_EN, SP_BL, SP_STARTS, SP_PMAX, SP_NESTED, SP_BYTES, SP_BST = range(8)
+
+def build_spans():
+    """The span layout from scratch: LIVE blocks (0 < size <= 1 MiB) grouped greedily into contiguous spans of at most 1 MiB (gaps < 512 bytes)."""
+    live = sorted((b, i["size"]) for b, i in allocs.items() if i["state"] == "LIVE" and 0 < i["size"] <= CACHE_MAX_BYTES)
+    spans = []
+    for b, sz in live:
+        if spans and b <= spans[-1][SP_EN] + 512 and b + sz - spans[-1][SP_ST] <= CACHE_MAX_BYTES: spans[-1][SP_EN] = max(spans[-1][SP_EN], b + sz); spans[-1][SP_BL].append((b, sz))
+        else: spans.append([b, b + sz, [(b, sz)]])
+    idx = {}
+    for sp in spans:          # block starts and the running maximum of block ends (blocks can nest: a make_shared object inside its control block)
+        starts, pmax, m, nested = [], [], 0, False
+        for b, sz in sp[SP_BL]:
+            if b < m: nested = True
+            starts.append(b); m = max(m, b + sz); pmax.append(m); idx[b] = sp
+        sp.extend((starts, pmax, nested, None, None))
+    _spans.update(layout=spans, index=idx, full=False)
+
+def relayout(touched):
+    """Update the span layout for blocks whose allocation status changed by plain new/free lines: a freed block leaves its span (the span's range
+    stays; an emptied span is dropped), a new one joins the span it lies in or next to (or starts its own). Only spans without nested blocks are
+    changed, and a new block must not overlap a neighbour; else False (the caller rebuilds the layout). The spans whose range changed are compared
+    with their last bytes over the common range (load_mem)."""
+    spans, idx, fresh = _spans["layout"], _spans["index"], _spans["fresh"]
+    for b in sorted(touched):
+        sp = idx.get(b)
+        if sp is not None:                               # it was in the layout: take it out (re-added below if it is LIVE again)
+            if sp[SP_NESTED]: return False
+            j = bisect.bisect_left(sp[SP_STARTS], b)
+            if j >= len(sp[SP_STARTS]) or sp[SP_STARTS][j] != b: return False
+            del sp[SP_BL][j], sp[SP_STARTS][j], sp[SP_PMAX][j]
+            del idx[b]; _mem.pop(b, None)
+            if not sp[SP_BL]: del spans[next(n for n, x in enumerate(spans) if x is sp)]
+        i = allocs.get(b)
+        if i is None or i["state"] != "LIVE" or not 0 < i["size"] <= CACHE_MAX_BYTES: continue
+        sz = i["size"]
+        k = bisect.bisect_right([x[SP_ST] for x in spans], b) - 1
+        sp = None
+        for c in ((spans[k],) if k >= 0 else ()) + ((spans[k + 1],) if k + 1 < len(spans) else ()):
+            if c[SP_NESTED] or b > c[SP_EN] + 512 or b + sz < c[SP_ST] - 512: continue
+            if max(c[SP_EN], b + sz) - min(c[SP_ST], b) > CACHE_MAX_BYTES: continue
+            sp = c; break
+        if sp is None:
+            sp = [b, b + sz, [], [], [], False, None, None]; spans.insert(k + 1, sp)
+        j = bisect.bisect_left(sp[SP_STARTS], b)
+        if (j > 0 and sp[SP_PMAX][j - 1] > b) or (j < len(sp[SP_STARTS]) and sp[SP_STARTS][j] < b + sz): return False      # overlaps a neighbour
+        sp[SP_BL].insert(j, (b, sz)); sp[SP_STARTS].insert(j, b); sp[SP_PMAX].insert(j, b + sz)      # no nesting: the running max of ends is the end
+        sp[SP_ST] = min(sp[SP_ST], b); sp[SP_EN] = max(sp[SP_EN], b + sz); idx[b] = sp; fresh.add(b)
+    return True
+
+def load_mem(layout_changed, touched=None):
+    """Read the LIVE blocks (<= 1 MiB) in a few contiguous spans. The span layout changes only when allocations changed: incrementally for plain
+    new/free lines (`touched`, relayout), else rebuilt. Returns (same, dirty): `same` when no span's bytes changed (and the layout is the same);
+    `dirty` = every block whose bytes may have changed (a superset: all blocks overlapping a differing CHUNK, and every block new in the layout),
+    re-sliced into _mem; the other blocks' _mem bytes are unchanged and still current. After a rebuild every block is re-sliced and `dirty` = the
+    blocks whose bytes differ from before (new blocks included)."""
+    old_mem = None; _spans["fresh"] = set()
+    if _spans["layout"] is None or (layout_changed and (touched is None or _spans["full"] or not relayout(touched))):
+        old_mem = dict(_mem); _mem.clear(); build_spans(); _spans["fresh"] = set()      # a failed relayout's partial work is discarded
     same = not layout_changed; dirty = set()
     inf = gdb.selected_inferior()
-    for k, (st, en, blocks, starts, pmax) in enumerate(_spans["layout"]):
+    for sp in _spans["layout"]:
+        st, en, blocks, starts, pmax = sp[SP_ST], sp[SP_EN], sp[SP_BL], sp[SP_STARTS], sp[SP_PMAX]
         try: m = bytes(inf.read_memory(st, en - st))
         except Exception: m = None                    # not cached this stop
-        old = _spans["bytes"][k]
-        if m is not None and m == old: continue
-        same = False; _spans["bytes"][k] = m
-        if m is None or old is None or len(old) != len(m):
-            for b, sz in blocks:
-                dirty.add(b)
-                if m is None: _mem.pop(b, None)
-                else: _mem[b] = m[b - st:b - st + sz]
+        old, ost = sp[SP_BYTES], sp[SP_BST]
+        if m is not None and ost == st and m == old: continue
+        same = False; sp[SP_BYTES], sp[SP_BST] = m, st
+        if m is None:
+            for b, sz in blocks: dirty.add(b); _mem.pop(b, None)
             continue
-        for lo, hi in diff_ranges(old, m):
-            j = bisect.bisect_right(starts, st + hi - 1) - 1
-            while j >= 0 and pmax[j] > st + lo:       # every block overlapping [lo, hi): none at or before j once the running max end is <= lo
+        if old is None: ranges = [(st, en)]
+        else:                                         # compare over the common range; what the span gained is changed
+            a, z = max(st, ost), min(en, ost + len(old))
+            ranges = [(a + lo, a + hi) for lo, hi in diff_ranges(old[a - ost:z - ost], m[a - st:z - st])] if a < z else []
+            if st < a: ranges.append((st, a))
+            if z < en: ranges.append((max(z, st), en))
+        for lo, hi in ranges:
+            j = bisect.bisect_right(starts, hi - 1) - 1
+            while j >= 0 and pmax[j] > lo:            # every block overlapping [lo, hi): none at or before j once the running max end is <= lo
                 b, sz = blocks[j]
-                if b + sz > st + lo: _mem[b] = m[b - st:b - st + sz]; dirty.add(b)
+                if b + sz > lo: _mem[b] = m[b - st:b - st + sz]; dirty.add(b)
                 j -= 1
-    if old_mem is not None: dirty = {b for b in dirty if old_mem.get(b) != _mem.get(b)}     # a new layout re-slices every block: keep those whose bytes changed
+    idx = _spans["index"]
+    for b in _spans["fresh"]:                         # a block new in the layout is sliced even where the span's bytes did not change (a reused address)
+        sp = idx.get(b)
+        if sp is None: continue
+        m = sp[SP_BYTES]; dirty.add(b)
+        if m is None: _mem.pop(b, None)
+        else: _mem[b] = m[b - sp[SP_BST]:b - sp[SP_BST] + allocs[b]["size"]]
+    if old_mem is not None: dirty = {b for b in dirty if old_mem.get(b) != _mem.get(b)}     # a rebuilt layout re-slices every block: keep those whose bytes changed
     return same, dirty
 
 def diff_ranges(a, b):
@@ -775,8 +829,9 @@ def stale_hidden(name, v):
     except Exception: return False
 
 def snapshot():
-    read_log(); alloc_changed = bool(_changed); dropped = invalidate(); mem_same, dirty = load_mem(alloc_changed); objs = {}; frames = []; gsal = None
+    read_log(); alloc_changed = bool(_changed); dropped = invalidate()
     touched, plain = _alog["touched"], _alog["plain"]; _alog["touched"], _alog["plain"] = set(), True
+    mem_same, dirty = load_mem(alloc_changed, touched if plain else None); objs = {}; frames = []; gsal = None
     if alloc_changed: _aver[0] += 1
     _objs[0] = objs; del _stack[:]; del _roots[:]; _dirty_now[0] = False
     f = gdb.newest_frame()
