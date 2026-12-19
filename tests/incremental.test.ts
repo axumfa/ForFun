@@ -197,3 +197,39 @@ int main() {
   assert.deepEqual(heapEvents(cached.trace), heapEvents(fresh.trace));
   assert.deepEqual(heapAt(cached.trace as never), heapAt(fresh.trace as never));
 });
+
+test("the heap byte layout follows new/free incrementally (a block far away, a freed middle block, a reused address with the same bytes, a nested make_shared block): same heap as without the cache", async () => {
+  const f = src("layout.cpp", `#include <cstdlib>
+#include <memory>
+struct Node { int val; Node* next; };
+int main() {
+  Node* a = new Node{1, nullptr};
+  char* gap = (char*)malloc(4000);
+  gap[0] = 'x';
+  Node* b = new Node{2, a};
+  free(gap);
+  Node* c = new Node{3, b};
+  b->next = nullptr;
+  delete a;
+  Node* d = new Node{1, nullptr};
+  d->next = c;
+  auto sp = std::make_shared<Node>();
+  sp->val = 9;
+  Node* e = new Node{5, d};
+  e->val = 6;
+  delete b;
+  c->next = e;
+  sp.reset();
+  Node* g = new Node{7, c};
+  g->next->val = 8;
+  return 0;
+}
+`);
+  const heapEvents = (t: { steps: { events: { type: string }[] }[] }) => t.steps.map((s) => JSON.stringify(s.events.filter((e) => e.type !== "local_changed")));
+  const heapAt = (t: never) => { const h = new History(t); return Array.from({ length: h.length }, (_, i) => JSON.stringify(h.stateAt(i).objects)); };
+  const cached = await withEnv({ DSV_NO_CACHE: "0" }, () => runTrace(f, cfg)), fresh = await withEnv({ DSV_NO_CACHE: "1" }, () => runTrace(f, cfg));
+  for (const r of [cached, fresh]) { assert.equal(r.trace.end?.reason, "exited", r.trace.end?.message); assert.equal(r.trace.end?.exitCode, 0); }
+  assert.ok((cached.trace.end!.snapshots!.allocPatched ?? 0) >= 4, JSON.stringify(cached.trace.end!.snapshots));
+  assert.deepEqual(heapEvents(cached.trace), heapEvents(fresh.trace));
+  assert.deepEqual(heapAt(cached.trace as never), heapAt(fresh.trace as never));
+});
