@@ -57,14 +57,14 @@ def read_log():
         a = int(p[1], 16)
         if p[0] == "A":
             if children.get(a) or allocs.get(a, {}).get("state") == "LIVE": _alog["plain"] = False
-            drop_children(a); allocs[a] = {"size": int(p[2]), "state": "LIVE"}; known.pop(a, None); _changed.append((a, a + max(int(p[2]), 1))); _alog["touched"].add(a)
+            drop_children(a); alloc_put(a, int(p[2])); known.pop(a, None); _changed.append((a, a + max(int(p[2]), 1))); _alog["touched"].add(a)
         elif p[0] == "R":     # realloc: R old new size. The learned type follows the block, whether it grew in place or moved.
             _alog["plain"] = False
             new = int(p[2], 16); ty = known.get(a) if a else None
             if a in allocs: _changed.append((a, a + max(allocs[a]["size"], 1)))
             _changed.append((new, new + max(int(p[3]), 1)))
             if a and a != new and a in allocs: allocs[a]["state"] = "FREED"      # moved: the old block is freed (keeps its type, like free())
-            allocs[new] = {"size": int(p[3]), "state": "LIVE"}
+            alloc_put(new, int(p[3]))
             if a != new: known.pop(new, None)
             if ty is not None: known[new] = ty
         elif p[0] == "F":
@@ -77,19 +77,37 @@ def read_log():
 
 def drop_children(b):
     for c in children.pop(b, ()):
-        i = allocs.pop(c, None); known.pop(c, None)
+        i = alloc_pop(c); known.pop(c, None)
         if i: _changed.append((c, c + max(i["size"], 1)))
 
+_starts = []         # sorted bases of `allocs` (find_alloc's index)
+_ord = {}            # base -> rank of its insertion into `allocs` (= its dict order: re-assigning a key keeps its place, popping it loses it)
+_rank = [0]; _maxsz = [1]   # next rank; the largest block size ever seen (a block containing addr starts after addr - _maxsz)
+
+def alloc_put(b, size):
+    """allocs[b] = a LIVE block of `size`, keeping find_alloc's index."""
+    if b not in allocs: bisect.insort(_starts, b); _ord[b] = _rank[0]; _rank[0] += 1
+    allocs[b] = {"size": size, "state": "LIVE"}
+    if size > _maxsz[0]: _maxsz[0] = size
+
+def alloc_pop(b):
+    i = allocs.pop(b, None)
+    if i is not None: del _starts[bisect.bisect_left(_starts, b)]; del _ord[b]
+    return i
+
 def find_alloc(addr):
-    """Innermost live allocation containing addr (a make_shared object nests inside its control block); else a freed one (live wins over stale: freed blocks may overlap reused memory)."""
+    """Innermost live allocation containing addr (a make_shared object nests inside its control block); else a freed one (live wins over stale: freed blocks may overlap reused memory).
+    Smallest size wins; among equal sizes the block inserted first (the order a scan of `allocs` would meet them)."""
     i0 = allocs.get(addr)                       # fast path: a LIVE block that starts exactly at addr is the innermost one containing it (a make_shared child starts strictly inside its parent)
     if i0 is not None and i0["state"] == "LIVE": return addr, i0
-    best = stale = (None, None)
-    for b, i in allocs.items():
-        if b <= addr < b + max(i["size"], 1):
+    best = stale = (None, None); bk = sk = None
+    for k in range(bisect.bisect_right(_starts, addr - _maxsz[0]), bisect.bisect_right(_starts, addr)):
+        b = _starts[k]; i = allocs[b]
+        if addr < b + max(i["size"], 1):
+            key = (i["size"], _ord[b])
             if i["state"] == "LIVE":
-                if best[0] is None or i["size"] < best[1]["size"]: best = (b, i)
-            elif stale[0] is None or i["size"] < stale[1]["size"]: stale = (b, i)
+                if bk is None or key < bk: best, bk = (b, i), key
+            elif sk is None or key < sk: stale, sk = (b, i), key
     return best if best[0] is not None else stale
 
 SP_RE = re.compile(r"^std::(?:__cxx11::)?(?:shared_ptr|weak_ptr|__shared_ptr|__weak_ptr)<")
@@ -104,7 +122,7 @@ def register_inplace(v):
         if info is None or info["state"] != "LIVE": return
         size = v["_M_ptr"].type.strip_typedefs().target().strip_typedefs().sizeof
         if size <= 0 or not (pi < p and p + size <= pi + info["size"]): return
-        allocs[p] = {"size": size, "state": "LIVE"}; children.setdefault(pi, []).append(p); cache_clear(); _spans["full"] = True; _dirty_now[0] = True; _aver[0] += 1      # rare (make_shared): start over
+        alloc_put(p, size); children.setdefault(pi, []).append(p); cache_clear(); _spans["full"] = True; _dirty_now[0] = True; _aver[0] += 1      # rare (make_shared): start over
     except Exception: pass
 
 def classify(addr):
@@ -972,6 +990,7 @@ def patch_table(dirty, ordered, mapping):
     if (relinked or not ordered) and len(upd) > 1: return None     # events would follow this table's order, which may differ from the walk's
     if relinked: _prev["relinked"] = True
     t = dict(prev); t.update(upd)
+    if len(upd) == 1: _delta.update({"from": prev, "to": t, "keys": tuple(upd)})     # several keys: events follow the table's order, so diff visits it whole
     return t
 
 _NONE = object()
@@ -1053,6 +1072,7 @@ def patch_alloc(touched, dirty, dropped):
         else: t[k] = v
     if len(t) >= MAX_OBJECTS: return None
     _prev["relinked"] = True; _prev["vis"] = None
+    _delta.update({"from": prev, "to": t, "keys": tuple(upd)})     # at most one of them makes events: their order does not matter
     return t
 
 def slim(v):
@@ -1061,9 +1081,15 @@ def slim(v):
         r = {k: v[k] for k in ("kind", "container", "type", "size", "truncated", "source", "addr") if k in v}; r["entries"] = []; return r
     return v
 
+_delta = {"from": None, "to": None, "keys": ()}   # the last patched table (`to`), the table it was patched from, and every key whose entry differs between them
+
 def diff(old, new):
     ev = []
-    for a, o in (() if new["objects"] is old["objects"] else new["objects"].items()):     # the same table: no object changed
+    no, oo = new["objects"], old["objects"]
+    if no is oo: items = ()                          # the same table: no object changed
+    elif _delta["to"] is no and _delta["from"] is oo: items = [(k, no[k]) for k in _delta["keys"] if k in no]     # a patch: only its keys can differ (a removed key makes no event)
+    else: items = no.items()
+    for a, o in items:
         p = old["objects"].get(a)
         if o is p: continue                          # the same cached entry as at the previous stop: nothing changed
         if o["state"] == "LIVE" and (p is None or p["state"] != "LIVE"):

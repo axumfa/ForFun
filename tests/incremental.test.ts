@@ -233,3 +233,29 @@ int main() {
   assert.deepEqual(heapEvents(cached.trace), heapEvents(fresh.trace));
   assert.deepEqual(heapAt(cached.trace as never), heapAt(fresh.trace as never));
 });
+
+test("pointers into a block are resolved by its start: interior pointer, freed block, a smaller block reusing the address of a freed one", async () => {
+  const code = `int main() {
+  int* a = new int[8];
+  int* mid = a + 3;
+  delete[] a;
+  char* c = new char[26];
+  int* far = a + 7;
+  c[0] = 'x';
+  delete[] c;
+  return 0;
+}
+`;
+  const lines = code.split("\n"), at = (h: History, text: string) => h.steps.findIndex((s) => s.line === lines.findIndex((l) => l.includes(text)) + 1);
+  const r = await runTrace(src("interior.cpp", code), cfg), h = new History(r.trace);
+  assert.equal(r.trace.end?.reason, "exited", r.trace.end?.message);
+  const ptr = (i: number, local: string) => h.stateAt(i).frames[0]!.locals[local] as { ptr: string; kind: string; obj?: string; offset?: number };
+  const a = ptr(at(h, "delete[] a;"), "a"), mid = ptr(at(h, "delete[] a;"), "mid");
+  assert.equal(mid.kind, "object"); assert.equal(mid.obj, a.obj); assert.equal(mid.offset, 12, "interior pointer: the int[8] block, 12 bytes in");
+  assert.equal(ptr(at(h, "char* c = new char[26];"), "mid").kind, "freed", "after delete[] the block is freed");
+  const i = at(h, "c[0] = 'x';"), c = ptr(i, "c"), m2 = ptr(i, "mid"), far = ptr(i, "far");
+  assert.equal(c.ptr, a.ptr, "premise: glibc gives the 26-byte block the freed 32-byte block's address (same size class)");
+  assert.equal(m2.kind, "object"); assert.equal(m2.obj, c.obj); assert.equal(m2.offset, 12, "12 bytes in: inside the live 26-byte block (live wins over freed)");
+  // One record per address: the new block replaces the freed one at the same address, so the freed block's tail belongs to no known block.
+  assert.equal(far.kind, "unresolved", "28 bytes in: past the 26-byte block; the freed 32-byte record at that address is gone"); assert.equal(far.obj, undefined);
+});
